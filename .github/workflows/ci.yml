@@ -22,6 +22,16 @@ jobs:
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
 
+      - name: Cache libmpv
+        uses: actions/cache@v4
+        with:
+          path: vendor/libmpv
+          key: libmpv-${{ runner.os }}-20261216-9880c3f7a5
+
+      - name: Fetch libmpv
+        shell: pwsh
+        run: ./scripts/fetch-libmpv.ps1
+
       - name: Check formatting
         run: cargo fmt --all -- --check
 

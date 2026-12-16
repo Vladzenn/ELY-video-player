@@ -26,6 +26,8 @@ eframe = { version = "0.38.1", default-features = false, features = [
     "system_fonts",
 ] }
 egui-phosphor = { version = "0.15.0", features = ["regular", "fill"] }
+libloading = "0.9.1"
+rfd = "0.18.0"
 
 [profile.release]
 opt-level = 3
