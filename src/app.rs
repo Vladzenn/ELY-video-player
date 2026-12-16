@@ -1021,17 +1021,23 @@ impl ElyApp {
             }
             Action::ToggleSidebar => self.sidebar_open = !self.sidebar_open,
             Action::ToggleSettings => self.settings_open = !self.settings_open,
-            Action::RegisterDefaultPlayer => match crate::platform::register_file_associations() {
-                Ok(()) => {
-                    self.notice = Some(
-                        "Opened Windows Default Apps settings — select ELY to set it as your default video player."
-                            .to_owned(),
-                    );
+            Action::RegisterDefaultPlayer => {
+                let current_file = self
+                    .player
+                    .as_ref()
+                    .and_then(|p| p.snapshot().current_file.clone());
+                match crate::platform::register_file_associations(current_file.as_deref()) {
+                    Ok(()) => {
+                        self.notice = Some(
+                            "Registered file types and opened Windows 'Open With' dialog."
+                                .to_owned(),
+                        );
+                    }
+                    Err(e) => {
+                        self.notice = Some(format!("Could not set default player: {e}"));
+                    }
                 }
-                Err(e) => {
-                    self.notice = Some(format!("Could not set default player: {e}"));
-                }
-            },
+            }
         }
     }
 

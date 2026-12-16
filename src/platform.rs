@@ -1,4 +1,4 @@
-//! Platform integration (Windows shell associations, notifications, Capabilities registration).
+//! Platform integration (Windows shell associations, notifications, OpenAs_RunDLL).
 
 const EXTENSIONS: &[&str] = &[
     ".mp4", ".mkv", ".avi", ".mov", ".webm", ".flv", ".wmv", ".m4v", ".ts", ".ogv", ".mp3",
@@ -6,7 +6,7 @@ const EXTENSIONS: &[&str] = &[
 ];
 
 #[cfg(windows)]
-pub fn register_file_associations() -> Result<(), String> {
+pub fn register_file_associations(sample_file: Option<&std::path::Path>) -> Result<(), String> {
     use winreg::RegKey;
     use winreg::enums::*;
 
@@ -97,7 +97,7 @@ pub fn register_file_associations() -> Result<(), String> {
         let _ = reg_apps_key.set_value("ELY Video Player", &caps_path);
     }
 
-    // 5. Create Start Menu shortcut so Windows recognizes it as an installed app
+    // 5. Create Start Menu shortcut
     if let Some(app_data) = directories::BaseDirs::new().and_then(|b| {
         b.config_dir()
             .parent()
@@ -120,9 +120,19 @@ pub fn register_file_associations() -> Result<(), String> {
         SHChangeNotify(0x0800_0000, 0x0000, std::ptr::null(), std::ptr::null());
     }
 
-    // 7. Open Windows Default Apps settings page
-    let _ = std::process::Command::new("cmd")
-        .args(["/c", "start", "ms-settings:defaultapps"])
+    // 7. Invoke Windows "Open With" dialog on sample file or open Default Programs control panel
+    if let Some(path) = sample_file
+        && path.exists()
+    {
+        let path_str = path.to_string_lossy();
+        let _ = std::process::Command::new("rundll32.exe")
+            .args(["shell32.dll,OpenAs_RunDLL", &path_str])
+            .spawn();
+        return Ok(());
+    }
+    let _ = std::process::Command::new("control")
+        .arg("/name")
+        .arg("Microsoft.DefaultPrograms")
         .spawn();
 
     Ok(())
@@ -144,7 +154,7 @@ pub fn is_file_association_registered() -> bool {
 }
 
 #[cfg(not(windows))]
-pub fn register_file_associations() -> Result<(), String> {
+pub fn register_file_associations(_sample_file: Option<&std::path::Path>) -> Result<(), String> {
     Err("File association registration is only supported on Windows.".to_owned())
 }
 
