@@ -66,7 +66,7 @@ The window is the video. Opening a file collapses the sidebar and hands the whol
 - **Resume and watched state** — playback position is saved per file (shared between playlists and direct single-file opens) and resumed unless the file is nearly finished. Files within the trailing 5% (capped for short clips) or 10 seconds count as watched.
 - **Continue Watching** — Home lists in-progress items with their remaining time and collection; click a card to resume. `Play all` starts from the first unwatched item, and the queue automatically advances when a file finishes.
 - Progress, playlists and settings are stored in `%APPDATA%\ELY Video Player\library.db`. Set `ELY_DATA_DIR` to use a different profile directory (handy for testing).
-- **Default video player** — click "Set as default video player" in the Settings panel (`S`) to register ELY as your default Windows handler for common video and audio formats (`.mp4`, `.mkv`, `.avi`, `.mov`, `.webm`, `.flv`, `.ts`, etc.).
+- **Default video player** — click "Set as default video player" in the Settings panel (`S`) to register ELY as your default Windows handler for common video and audio formats (`.mp4`, `.mkv`, `.avi`, `.mov`, `.webm`, `.flv`, `.ts`, etc.). This also opens the Windows Default Apps settings page so you can select ELY with one click.
 
 ## Multitrack audio
 

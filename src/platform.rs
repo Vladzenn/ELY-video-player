@@ -58,6 +58,11 @@ pub fn register_file_associations() -> Result<(), String> {
         SHChangeNotify(0x0800_0000, 0x0000, std::ptr::null(), std::ptr::null());
     }
 
+    // 4. Open Windows Default Apps settings page (Windows 10/11 requires UserChoice confirmation)
+    let _ = std::process::Command::new("cmd")
+        .args(["/c", "start", "ms-settings:defaultapps"])
+        .spawn();
+
     Ok(())
 }
 

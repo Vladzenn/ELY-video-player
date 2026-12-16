@@ -1024,7 +1024,7 @@ impl ElyApp {
             Action::RegisterDefaultPlayer => match crate::platform::register_file_associations() {
                 Ok(()) => {
                     self.notice = Some(
-                        "ELY is now registered as your default video player for video formats."
+                        "Opened Windows Default Apps settings — select ELY to set it as your default video player."
                             .to_owned(),
                     );
                 }
