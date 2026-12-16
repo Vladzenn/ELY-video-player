@@ -8,7 +8,7 @@ ELY aims to pair mpv's playback quality with:
 - **Folder playlists** — add a folder as a playlist, rescan it, and keep your place.
 - **Watched tracking** — resume positions, watched state, and a Continue Watching view shared across playlists.
 
-> Status: early development. The repository is being built milestone by milestone.
+> Status: early development. Single-file playback is working; folder playlists, watched tracking and multitrack audio mixing are the next milestones.
 
 ## Stack
 
@@ -44,6 +44,13 @@ cargo test --all-targets
 ```
 
 `vendor/` is intentionally not committed. The fetch script verifies the pinned archive's SHA-256 before extracting `libmpv-2.dll` and the mpv headers.
+
+## Playback
+
+- Open a file from the button, drag and drop it onto the window, or pass its path on the command line: `cargo run -- "D:\videos\clip.mp4"`.
+- Video is rendered by mpv's OpenGL renderer directly into the app window; audio files get a dedicated audio stage.
+- Transport controls: play/pause, replay, stop, seek bar with drag preview, ±5 s skip, volume (up to 130%), mute and playback speed.
+- Keyboard: `Space`/`K` play or pause, `←`/`→` seek 5 s (`Shift` for 1 s), `↑`/`↓` volume, `M` mute, `F`/`F11` fullscreen, `Esc` leave fullscreen, `[`/`]` speed, `Home`/`End`, `Ctrl+O` open.
 
 ## Roadmap
 
