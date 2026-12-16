@@ -1,4 +1,4 @@
-//! Platform integration (Windows shell associations, notifications).
+//! Platform integration (Windows shell associations, notifications, Capabilities registration).
 
 const EXTENSIONS: &[&str] = &[
     ".mp4", ".mkv", ".avi", ".mov", ".webm", ".flv", ".wmv", ".m4v", ".ts", ".ogv", ".mp3",
@@ -15,6 +15,7 @@ pub fn register_file_associations() -> Result<(), String> {
     let exe_str = current_exe
         .to_str()
         .ok_or_else(|| "Invalid executable path".to_owned())?;
+    let exe_dir = current_exe.parent().and_then(|p| p.to_str()).unwrap_or("");
 
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let classes = hkcu
@@ -43,7 +44,7 @@ pub fn register_file_associations() -> Result<(), String> {
         .set_value("", &format!("\"{}\" \"%1\"", exe_str))
         .map_err(|e| format!("Failed to set shell command value: {e}"))?;
 
-    // 2. Associate extensions
+    // 2. Associate extensions in Classes
     for ext in EXTENSIONS {
         let (ext_key, _) = classes
             .create_subkey(ext)
@@ -53,12 +54,73 @@ pub fn register_file_associations() -> Result<(), String> {
             .map_err(|e| format!("Failed to set extension value for {ext}: {e}"))?;
     }
 
-    // 3. Notify Windows shell of association change
+    // 3. Register App Paths so Windows shell can locate the exe
+    let app_paths = hkcu
+        .create_subkey(
+            "Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\ely-video-player.exe",
+        )
+        .map(|(k, _)| k)
+        .or_else(|_| {
+            hkcu.open_subkey_with_flags(
+                "Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\ely-video-player.exe",
+                KEY_WRITE,
+            )
+        });
+    if let Ok(app_path_key) = app_paths {
+        let _ = app_path_key.set_value("", &exe_str);
+        let _ = app_path_key.set_value("Path", &exe_dir);
+    }
+
+    // 4. Register Capabilities for Windows Default Apps selector
+    let caps_path = "Software\\Clients\\Media\\ELY Video Player\\Capabilities";
+    let (caps_key, _) = hkcu
+        .create_subkey(caps_path)
+        .map_err(|e| format!("Failed to create Capabilities key: {e}"))?;
+    let _ = caps_key.set_value("ApplicationName", &"ELY Video Player");
+    let _ = caps_key.set_value(
+        "ApplicationDescription",
+        &"A fast, native video player built on Rust and mpv.",
+    );
+
+    let (fa_key, _) = caps_key
+        .create_subkey("FileAssociations")
+        .map_err(|e| format!("Failed to create FileAssociations key: {e}"))?;
+    for ext in EXTENSIONS {
+        let _ = fa_key.set_value(ext, &"Ely.Video");
+    }
+
+    let reg_apps = hkcu
+        .create_subkey("Software\\RegisteredApplications")
+        .map(|(k, _)| k)
+        .or_else(|_| hkcu.open_subkey_with_flags("Software\\RegisteredApplications", KEY_WRITE));
+    if let Ok(reg_apps_key) = reg_apps {
+        let _ = reg_apps_key.set_value("ELY Video Player", &caps_path);
+    }
+
+    // 5. Create Start Menu shortcut so Windows recognizes it as an installed app
+    if let Some(app_data) = directories::BaseDirs::new().and_then(|b| {
+        b.config_dir()
+            .parent()
+            .map(|p| p.join("Roaming\\Microsoft\\Windows\\Start Menu\\Programs"))
+    }) {
+        let shortcut_path = app_data.join("ELY Video Player.lnk");
+        let ps_script = format!(
+            "$ws = New-Object -ComObject WScript.Shell; $sc = $ws.CreateShortcut('{}'); $sc.TargetPath = '{}'; $sc.WorkingDirectory = '{}'; $sc.Save()",
+            shortcut_path.display(),
+            exe_str,
+            exe_dir
+        );
+        let _ = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", &ps_script])
+            .spawn();
+    }
+
+    // 6. Notify Windows shell of association change
     unsafe {
         SHChangeNotify(0x0800_0000, 0x0000, std::ptr::null(), std::ptr::null());
     }
 
-    // 4. Open Windows Default Apps settings page (Windows 10/11 requires UserChoice confirmation)
+    // 7. Open Windows Default Apps settings page
     let _ = std::process::Command::new("cmd")
         .args(["/c", "start", "ms-settings:defaultapps"])
         .spawn();
