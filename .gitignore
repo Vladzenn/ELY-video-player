@@ -1,0 +1,18 @@
+# Rust build output
+/target/
+
+# Fetched third-party libraries and headers (see scripts/fetch-libmpv.ps1)
+/vendor/
+
+# Local packages and screenshots
+/dist/
+/build/
+*.pdb
+*.log
+
+# Editor / OS noise
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+desktop.ini

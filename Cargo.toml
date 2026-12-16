@@ -1,0 +1,40 @@
+[package]
+name = "ely-video-player"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "GPL-3.0-or-later"
+description = "A fast, native video player built on Rust and mpv, with multitrack audio mixing and folder playlists."
+repository = "https://github.com/Vladzenn/ELY-video-player"
+publish = false
+
+[lib]
+name = "ely_video_player"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ely-video-player"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.38.1", default-features = false, features = [
+    "accesskit",
+    "clipboard",
+    "default_fonts",
+    "glow",
+    "links",
+    "system_fonts",
+] }
+egui-phosphor = { version = "0.15.0", features = ["regular", "fill"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2
