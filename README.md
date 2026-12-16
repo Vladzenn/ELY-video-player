@@ -8,7 +8,7 @@ ELY aims to pair mpv's playback quality with:
 - **Folder playlists** — add a folder as a playlist, rescan it, and keep your place.
 - **Watched tracking** — resume positions, watched state, and a Continue Watching view shared across playlists.
 
-> Status: early development. Single-file playback is working; folder playlists, watched tracking and multitrack audio mixing are the next milestones.
+> Status: early development. Single-file playback plus folder playlists, resume/watched tracking and Continue Watching are working; multitrack audio mixing is the next milestone.
 
 ## Stack
 
@@ -16,7 +16,7 @@ ELY aims to pair mpv's playback quality with:
 | --- | --- |
 | UI | Rust, `eframe`/`egui` with the OpenGL (`glow`) renderer |
 | Playback engine | `libmpv` (LGPL Windows build), loaded dynamically and rendered into an app-owned GPU texture |
-| Storage | SQLite (planned) |
+| Storage | SQLite (`rusqlite`, bundled) |
 | Platform | Windows 10/11 x86-64 |
 
 No Electron, no WebView, no browser runtime.
@@ -47,10 +47,17 @@ cargo test --all-targets
 
 ## Playback
 
-- Open a file from the button, drag and drop it onto the window, or pass its path on the command line: `cargo run -- "D:\videos\clip.mp4"`.
-- Video is rendered by mpv's OpenGL renderer directly into the app window; audio files get a dedicated audio stage.
-- Transport controls: play/pause, replay, stop, seek bar with drag preview, ±5 s skip, volume (up to 130%), mute and playback speed.
-- Keyboard: `Space`/`K` play or pause, `←`/`→` seek 5 s (`Shift` for 1 s), `↑`/`↓` volume, `M` mute, `F`/`F11` fullscreen, `Esc` leave fullscreen, `[`/`]` speed, `Home`/`End`, `Ctrl+O` open.
+- Open a file from the button, drag and drop it onto the window, or pass its path on the command line: `cargo run -- "D:\videos\clip.mp4"`. Drop or pass a folder to add it as a playlist.
+- Video is rendered by mpv's OpenGL renderer directly into the app window; audio files get a dedicated audio stage and metadata.
+- Transport controls: play/pause, replay, stop, previous/next in the queue, seek bar with drag preview, ±5 s skip, volume (up to 130%), mute and playback speed.
+- Keyboard: `Space`/`K` play or pause, `←`/`→` seek 5 s (`Shift` for 1 s), `↑`/`↓` volume, `M` mute, `P`/`N` previous/next, `F`/`F11` fullscreen, `Esc` leave fullscreen, `[`/`]` speed, `Home`/`End`, `Ctrl+O` open.
+
+## Library
+
+- **Folder playlists** — add any folder from Home or Playlists. Nested folders are scanned up to 12 levels deep, hidden and system folders are skipped, and files are ordered naturally (`episode 2` before `episode 10`). Rescanning picks up added/removed files without losing progress.
+- **Resume and watched state** — playback position is saved per file (shared between playlists and direct single-file opens) and resumed unless the file is nearly finished. Files within the trailing 5% (capped for short clips) or 10 seconds count as watched.
+- **Continue Watching** — Home lists in-progress items with their remaining time and collection; click a card to resume. `Play all` starts from the first unwatched item, and the queue automatically advances when a file finishes.
+- Progress, playlists and settings are stored in `%APPDATA%\ELY Video Player\library.db`. Set `ELY_DATA_DIR` to use a different profile directory (handy for testing).
 
 ## Roadmap
 

@@ -1,23 +1,39 @@
-//! Root application state, shell layout and the player screen.
+//! Root application state, library screens, and the player screen.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{
     self, Align, Align2, Color32, FontFamily, FontId, Layout, Pos2, Rect, RichText, Sense, Stroke,
-    Vec2,
+    Vec2, pos2, vec2,
 };
 use eframe::glow;
 use egui_phosphor::regular as icon;
 
+use crate::library::{
+    ContinueItem, Library, MediaItem, PlaylistSummary, is_audio_path, is_finished, title_for_path,
+};
 use crate::player::{PlaybackPhase, Player, PlayerSnapshot, RenderContext, RenderState, render};
 use crate::theme;
 
+const AUTO_ADVANCE_DELAY: Duration = Duration::from_millis(1600);
+const PROGRESS_SAVE_INTERVAL: Duration = Duration::from_millis(2000);
+const SETTINGS_SAVE_INTERVAL: Duration = Duration::from_millis(800);
+const MAX_CONTINUE_ITEMS: u32 = 12;
+
 const MEDIA_EXTENSIONS: &[&str] = &[
     "mp4", "mkv", "webm", "mov", "avi", "m4v", "wmv", "flv", "mpg", "mpeg", "ts", "m2ts", "mts",
-    "ogv", "3gp", "mp3", "flac", "wav", "m4a", "aac", "ogg", "opus", "wma", "mka", "m3u", "m3u8",
+    "ogv", "3gp", "vob", "divx", "rmvb", "asf", "mp3", "flac", "wav", "m4a", "aac", "ogg", "opus",
+    "wma", "mka", "ac3", "dts", "alac", "aiff", "ape", "wv",
 ];
+
+#[derive(Debug, Clone)]
+struct QueueEntry {
+    media_id: Option<i64>,
+    path: PathBuf,
+    title: String,
+}
 
 pub struct ElyApp {
     // Declared before `player`: the render context must be freed before mpv is destroyed.
@@ -25,12 +41,36 @@ pub struct ElyApp {
     player: Option<Player>,
     engine_error: Option<String>,
     egui_ctx: egui::Context,
+
+    library: Option<Library>,
+    library_error: Option<String>,
+    library_dirty: bool,
+    playlists: Vec<PlaylistSummary>,
+    continue_items: Vec<ContinueItem>,
+    playlist_items: Vec<MediaItem>,
+    selected_playlist: Option<i64>,
+    loaded_playlist: Option<i64>,
+    confirm_remove: Option<i64>,
+
     section: Section,
     seek_preview: Option<f64>,
     fullscreen: bool,
     last_window_title: Option<String>,
     last_dir: Option<PathBuf>,
     notice: Option<String>,
+
+    queue: Vec<QueueEntry>,
+    queue_index: Option<usize>,
+    queue_source: Option<(i64, String)>,
+    last_phase: PlaybackPhase,
+    last_saved_position: f64,
+    last_saved_at: Instant,
+    pending_advance: Option<Instant>,
+
+    saved_volume: f64,
+    saved_speed: f64,
+    saved_mute: bool,
+    last_settings_save: Instant,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,17 +81,43 @@ enum Section {
 }
 
 #[derive(Debug, Clone, Copy)]
-enum PlayerAction {
+enum Action {
     TogglePause,
-    Replay,
+    Replay {
+        from_start: bool,
+    },
     Stop,
     Seek(f64),
-    SeekBy(f64),
     SetVolume(f64),
     SetSpeed(f64),
     ToggleMute,
     ToggleFullscreen,
-    OpenDialog,
+    OpenFileDialog,
+    AddFolderDialog,
+    RetryLibrary,
+    Next,
+    Previous,
+    PlayQueueIndex(usize),
+    OpenPlaylist(i64),
+    ClosePlaylist,
+    RescanPlaylist(i64),
+    AskRemovePlaylist(i64),
+    CancelRemovePlaylist,
+    RemovePlaylist(i64),
+    PlayItem {
+        playlist_id: i64,
+        media_id: i64,
+        from_start: bool,
+    },
+    PlayContinue {
+        playlist_id: i64,
+        media_id: i64,
+    },
+    PlayAll(i64),
+    ToggleWatched {
+        media_id: i64,
+        watched: bool,
+    },
 }
 
 impl ElyApp {
@@ -61,23 +127,62 @@ impl ElyApp {
             render::install_proc_resolver(resolver);
         }
 
+        let now = Instant::now();
         let mut app = Self {
             render: Arc::new(Mutex::new(RenderState::new())),
             player: None,
             engine_error: None,
             egui_ctx: cc.egui_ctx.clone(),
+            library: None,
+            library_error: None,
+            library_dirty: true,
+            playlists: Vec::new(),
+            continue_items: Vec::new(),
+            playlist_items: Vec::new(),
+            selected_playlist: None,
+            loaded_playlist: None,
+            confirm_remove: None,
             section: Section::Home,
             seek_preview: None,
             fullscreen: false,
             last_window_title: None,
             last_dir: None,
             notice: None,
+            queue: Vec::new(),
+            queue_index: None,
+            queue_source: None,
+            last_phase: PlaybackPhase::Idle,
+            last_saved_position: 0.0,
+            last_saved_at: now,
+            pending_advance: None,
+            saved_volume: 100.0,
+            saved_speed: 1.0,
+            saved_mute: false,
+            last_settings_save: now,
         };
+        // The library is opened first so persisted volume/speed can be applied to mpv.
+        app.initialize_library();
         app.initialize_engine(cc.gl.as_deref());
-        if let Some(path) = startup_media_path() {
+        app.sync_library();
+        if let Some(path) = startup_path() {
             app.open_path(path);
+            app.sync_library();
         }
         app
+    }
+
+    fn initialize_library(&mut self) {
+        match Library::open_default() {
+            Ok(library) => {
+                self.library = Some(library);
+                self.library_error = None;
+            }
+            Err(error) => {
+                self.library = None;
+                self.library_error = Some(error);
+            }
+        }
+        self.library_dirty = true;
     }
 
     /// Frees any previous engine and creates a new mpv handle plus GL render context.
@@ -89,6 +194,7 @@ impl ElyApp {
         }
         self.player = None;
         self.seek_preview = None;
+        self.last_phase = PlaybackPhase::Idle;
 
         let player = match Player::new(self.egui_ctx.clone()) {
             Ok(player) => player,
@@ -114,6 +220,7 @@ impl ElyApp {
                 }
                 self.player = Some(player);
                 self.engine_error = None;
+                self.apply_saved_settings();
             }
             Err(error) => {
                 drop(player);
@@ -122,36 +229,115 @@ impl ElyApp {
         }
     }
 
-    fn open_path(&mut self, path: PathBuf) {
-        if path.is_dir() {
-            self.notice = Some(
-                "Folder playlists are coming in the next milestone. Open a media file for now."
-                    .to_owned(),
-            );
-            return;
+    fn apply_saved_settings(&mut self) {
+        let mut volume = None;
+        let mut speed = None;
+        let mut mute = None;
+        if let Some(library) = &self.library {
+            volume = library
+                .get_setting("volume")
+                .and_then(|value| value.parse::<f64>().ok());
+            speed = library
+                .get_setting("speed")
+                .and_then(|value| value.parse::<f64>().ok());
+            mute = library
+                .get_setting("mute")
+                .map(|value| value == "true" || value == "1");
         }
-        if let Some(parent) = path.parent() {
-            self.last_dir = Some(parent.to_path_buf());
+        if let Some(player) = self.player.as_mut() {
+            if let Some(volume) = volume {
+                player.set_volume(volume);
+            }
+            if let Some(speed) = speed {
+                player.set_speed(speed);
+            }
+            if let Some(mute) = mute
+                && player.snapshot().mute != mute
+            {
+                player.toggle_mute();
+            }
         }
-        let Some(player) = self.player.as_mut() else {
-            self.notice =
-                Some("The playback engine is unavailable. Retry it from Settings.".to_owned());
+        if let Some(player) = &self.player {
+            let snapshot = player.snapshot();
+            self.saved_volume = snapshot.volume;
+            self.saved_speed = snapshot.speed;
+            self.saved_mute = snapshot.mute;
+        }
+    }
+
+    fn persist_settings_if_changed(&mut self, force: bool) {
+        let Some(snapshot) = self.player.as_ref().map(|player| player.snapshot().clone()) else {
             return;
         };
-        self.seek_preview = None;
-        match player.open(&path) {
-            Ok(()) => {
-                self.section = Section::Home;
-                self.notice = None;
+        let changed = (snapshot.volume - self.saved_volume).abs() > 1e-6
+            || (snapshot.speed - self.saved_speed).abs() > 1e-6
+            || snapshot.mute != self.saved_mute;
+        if !changed || (!force && self.last_settings_save.elapsed() < SETTINGS_SAVE_INTERVAL) {
+            return;
+        }
+        if let Some(library) = &self.library {
+            let _ = library.set_setting("volume", &format!("{:.2}", snapshot.volume));
+            let _ = library.set_setting("speed", &format!("{:.3}", snapshot.speed));
+            let _ = library.set_setting("mute", if snapshot.mute { "true" } else { "false" });
+        }
+        self.saved_volume = snapshot.volume;
+        self.saved_speed = snapshot.speed;
+        self.saved_mute = snapshot.mute;
+        self.last_settings_save = Instant::now();
+    }
+
+    /// Reloads cached playlists, Continue Watching rows and the open playlist.
+    fn sync_library(&mut self) {
+        let selection_changed = self.selected_playlist != self.loaded_playlist;
+        if !self.library_dirty && !selection_changed {
+            return;
+        }
+        self.library_dirty = false;
+
+        let Some(library) = &self.library else {
+            self.playlists.clear();
+            self.continue_items.clear();
+            self.playlist_items.clear();
+            self.loaded_playlist = None;
+            return;
+        };
+
+        if let Ok(playlists) = library.playlists() {
+            self.playlists = playlists;
+        }
+        if let Ok(items) = library.continue_watching(MAX_CONTINUE_ITEMS) {
+            self.continue_items = items;
+        }
+
+        match self.selected_playlist {
+            Some(selected)
+                if self
+                    .playlists
+                    .iter()
+                    .any(|playlist| playlist.id == selected) =>
+            {
+                if let Ok(items) = library.playlist_items(selected) {
+                    self.playlist_items = items;
+                    self.loaded_playlist = Some(selected);
+                }
             }
-            Err(error) => {
-                self.notice = Some(format!(
-                    "Could not open {}: {error}",
-                    path.file_name()
-                        .map(|name| name.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| path.display().to_string())
-                ));
+            Some(_) => {
+                self.selected_playlist = None;
+                self.playlist_items.clear();
+                self.loaded_playlist = None;
             }
+            None => {
+                self.playlist_items.clear();
+                self.loaded_playlist = None;
+            }
+        }
+    }
+
+    fn open_path(&mut self, path: PathBuf) {
+        if path.is_dir() {
+            self.add_folder(path);
+        } else {
+            self.play_single_file(path);
         }
     }
 
@@ -169,64 +355,514 @@ impl ElyApp {
             dialog = dialog.set_directory(dir);
         }
         if let Some(path) = dialog.pick_file() {
-            self.open_path(path);
+            self.play_single_file(path);
         }
     }
 
-    fn apply_player_action(
-        &mut self,
-        action: PlayerAction,
-        ctx: &egui::Context,
-        gl: Option<&glow::Context>,
-    ) {
-        match action {
-            PlayerAction::TogglePause => {
+    fn choose_folder(&mut self) {
+        if self.library.is_none() {
+            self.notice =
+                Some("The library is unavailable. Retry it from Home or Settings.".to_owned());
+            return;
+        }
+        let mut dialog = rfd::FileDialog::new().set_title("Add folder as playlist");
+        if let Some(dir) = &self.last_dir {
+            dialog = dialog.set_directory(dir);
+        }
+        if let Some(folder) = dialog.pick_folder() {
+            self.add_folder(folder);
+        }
+    }
+
+    fn add_folder(&mut self, folder: PathBuf) {
+        if let Some(parent) = folder.parent() {
+            self.last_dir = Some(parent.to_path_buf());
+        }
+        let Some(library) = &self.library else {
+            self.notice =
+                Some("The library is unavailable. Retry it from Home or Settings.".to_owned());
+            return;
+        };
+        let folder_name = folder
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| folder.display().to_string());
+        match library.add_folder(&folder) {
+            Ok(summary) => {
+                self.selected_playlist = Some(summary.playlist_id);
+                self.loaded_playlist = None;
+                self.confirm_remove = None;
+                self.section = Section::Playlists;
+                self.notice = if summary.total == 0 {
+                    Some(format!(
+                        "No supported video or audio files were found in {folder_name}."
+                    ))
+                } else {
+                    None
+                };
+                self.library_dirty = true;
+                self.sync_library();
+            }
+            Err(error) => {
+                self.notice = Some(format!("Could not add folder: {error}"));
+            }
+        }
+    }
+
+    fn playlist_name(&self, playlist_id: i64) -> String {
+        self.playlists
+            .iter()
+            .find(|playlist| playlist.id == playlist_id)
+            .map(|playlist| playlist.name.clone())
+            .unwrap_or_else(|| "playlist".to_owned())
+    }
+
+    fn rescan_playlist(&mut self, playlist_id: i64) {
+        let Some(library) = &self.library else {
+            return;
+        };
+        match library.rescan_playlist(playlist_id) {
+            Ok(summary) => {
+                self.library_dirty = true;
+                self.sync_library();
+                let name = self.playlist_name(playlist_id);
+                self.notice = Some(format!(
+                    "Rescanned {name}: {} items ({} new, {} removed).",
+                    summary.total, summary.added, summary.removed
+                ));
+            }
+            Err(error) => self.notice = Some(error),
+        }
+    }
+
+    fn remove_playlist(&mut self, playlist_id: i64) {
+        let Some(library) = &self.library else {
+            return;
+        };
+        match library.remove_playlist(playlist_id) {
+            Ok(()) => {
+                if self.selected_playlist == Some(playlist_id) {
+                    self.selected_playlist = None;
+                }
+                self.confirm_remove = None;
+                self.library_dirty = true;
+                self.sync_library();
+            }
+            Err(error) => self.notice = Some(error),
+        }
+    }
+
+    fn toggle_watched(&mut self, media_id: i64, watched: bool) {
+        let Some(library) = &self.library else {
+            return;
+        };
+        match library.set_watched(media_id, watched) {
+            Ok(()) => {
+                self.library_dirty = true;
+                self.sync_library();
+            }
+            Err(error) => self.notice = Some(error),
+        }
+    }
+
+    fn open_playlist(&mut self, playlist_id: i64) {
+        self.selected_playlist = Some(playlist_id);
+        self.confirm_remove = None;
+        self.section = Section::Playlists;
+        self.sync_library();
+    }
+
+    // ----- Playback queue --------------------------------------------------
+
+    fn current_media_id(&self) -> Option<i64> {
+        self.queue_index
+            .and_then(|index| self.queue.get(index))
+            .and_then(|entry| entry.media_id)
+    }
+
+    fn next_queue_index(&self) -> Option<usize> {
+        let index = self.queue_index?;
+        (index + 1 < self.queue.len()).then_some(index + 1)
+    }
+
+    fn previous_queue_index(&self) -> Option<usize> {
+        self.queue_index?.checked_sub(1)
+    }
+
+    fn play_single_file(&mut self, path: PathBuf) {
+        let mut media_id = None;
+        if let Some(library) = &self.library {
+            match library.upsert_media(&path) {
+                Ok(state) => media_id = Some(state.id),
+                Err(error) => {
+                    self.notice = Some(format!("Could not save file to the library: {error}"));
+                }
+            }
+        }
+        let title = title_for_path(&path);
+        self.queue = vec![QueueEntry {
+            media_id,
+            path,
+            title,
+        }];
+        self.queue_source = None;
+        self.play_queue_index(0, false);
+    }
+
+    fn build_playlist_queue(&mut self, playlist_id: i64) -> Option<Vec<MediaItem>> {
+        let Some(library) = &self.library else {
+            self.notice = Some("The library is unavailable.".to_owned());
+            return None;
+        };
+        let items = match library.playlist_items(playlist_id) {
+            Ok(items) => items,
+            Err(error) => {
+                self.notice = Some(error);
+                return None;
+            }
+        };
+        let name = library
+            .playlist(playlist_id)
+            .ok()
+            .flatten()
+            .map(|playlist| playlist.name);
+        self.queue = items
+            .iter()
+            .map(|item| QueueEntry {
+                media_id: Some(item.id),
+                path: item.path.clone(),
+                title: item.title.clone(),
+            })
+            .collect();
+        self.queue_source = name.map(|name| (playlist_id, name));
+        Some(items)
+    }
+
+    fn play_from_playlist(&mut self, playlist_id: i64, media_id: i64, from_start: bool) {
+        let Some(items) = self.build_playlist_queue(playlist_id) else {
+            return;
+        };
+        let Some(index) = items.iter().position(|item| item.id == media_id) else {
+            self.notice = Some("That item is no longer in this playlist.".to_owned());
+            self.library_dirty = true;
+            self.sync_library();
+            return;
+        };
+        self.play_queue_index(index, from_start);
+    }
+
+    fn play_continue(&mut self, playlist_id: i64, media_id: i64) {
+        let exists = self
+            .library
+            .as_ref()
+            .and_then(|library| library.playlist(playlist_id).ok().flatten())
+            .is_some();
+        if !exists {
+            self.notice = Some("That folder playlist is no longer available.".to_owned());
+            self.library_dirty = true;
+            self.sync_library();
+            return;
+        }
+        self.play_from_playlist(playlist_id, media_id, false);
+    }
+
+    fn play_all(&mut self, playlist_id: i64) {
+        let Some(items) = self.build_playlist_queue(playlist_id) else {
+            return;
+        };
+        if items.is_empty() {
+            self.notice = Some("This playlist has no playable items yet.".to_owned());
+            return;
+        }
+        let index = items.iter().position(|item| !item.watched).unwrap_or(0);
+        self.play_queue_index(index, false);
+    }
+
+    fn play_queue_index(&mut self, index: usize, from_start: bool) {
+        if index >= self.queue.len() {
+            return;
+        }
+        self.persist_current(true);
+        self.pending_advance = None;
+        self.seek_preview = None;
+
+        let entry = self.queue[index].clone();
+        let mut start = None;
+        if !from_start
+            && let (Some(library), Some(media_id)) = (&self.library, entry.media_id)
+            && let Ok(Some(state)) = library.playback_state(media_id)
+        {
+            start = library.resume_position(&state);
+        }
+
+        let Some(player) = self.player.as_mut() else {
+            self.notice =
+                Some("The playback engine is unavailable. Retry it from Settings.".to_owned());
+            return;
+        };
+        if let Err(error) = player.open_at(&entry.path, start) {
+            self.notice = Some(format!("Could not open {}: {error}", entry.title));
+            self.queue_index = Some(index);
+            self.section = Section::Home;
+            return;
+        }
+
+        self.queue_index = Some(index);
+        self.last_phase = PlaybackPhase::Loading;
+        self.last_saved_position = start.unwrap_or(0.0);
+        self.last_saved_at = Instant::now();
+        if let Some(parent) = entry.path.parent() {
+            self.last_dir = Some(parent.to_path_buf());
+        }
+        if let (Some(library), Some(media_id)) = (&self.library, entry.media_id) {
+            let _ = library.begin_playback(media_id, start.unwrap_or(0.0));
+            self.library_dirty = true;
+        }
+        self.section = Section::Home;
+        self.notice = None;
+    }
+
+    fn toggle_play_pause(&mut self) {
+        let Some(phase) = self.player.as_ref().map(|player| player.snapshot().phase()) else {
+            return;
+        };
+        match phase {
+            PlaybackPhase::Ended => self.replay_current(true),
+            PlaybackPhase::Error => self.replay_current(false),
+            _ => {
                 if let Some(player) = self.player.as_mut() {
                     player.toggle_pause();
                 }
             }
-            PlayerAction::Replay => {
-                self.seek_preview = None;
-                if let Some(player) = self.player.as_mut() {
-                    let _ = player.replay();
-                }
+        }
+    }
+
+    fn replay_current(&mut self, from_start: bool) {
+        self.pending_advance = None;
+        if let Some(index) = self.queue_index {
+            self.play_queue_index(index, from_start);
+        }
+    }
+
+    fn go_next(&mut self) {
+        if let Some(index) = self.next_queue_index() {
+            self.play_queue_index(index, false);
+        }
+    }
+
+    fn go_previous(&mut self) {
+        let position = self
+            .player
+            .as_ref()
+            .and_then(|player| player.snapshot().time_pos)
+            .unwrap_or(0.0);
+        if position > 3.0 || self.previous_queue_index().is_none() {
+            if let Some(player) = self.player.as_mut() {
+                player.seek_absolute(0.0);
             }
-            PlayerAction::Stop => {
-                self.seek_preview = None;
-                if let Some(player) = self.player.as_mut() {
-                    player.stop();
-                }
+        } else if let Some(index) = self.previous_queue_index() {
+            self.play_queue_index(index, false);
+        }
+    }
+
+    fn stop_playback(&mut self) {
+        self.persist_current(true);
+        if let Some(player) = self.player.as_mut() {
+            player.stop();
+        }
+        self.queue.clear();
+        self.queue_index = None;
+        self.queue_source = None;
+        self.pending_advance = None;
+        self.seek_preview = None;
+        self.last_phase = PlaybackPhase::Idle;
+        self.library_dirty = true;
+        self.sync_library();
+    }
+
+    /// Writes the current position (or finished state) to the library.
+    fn persist_current(&mut self, force: bool) {
+        let Some(index) = self.queue_index else {
+            return;
+        };
+        let Some(media_id) = self.queue.get(index).and_then(|entry| entry.media_id) else {
+            return;
+        };
+        let Some(snapshot) = self.player.as_ref().map(|player| player.snapshot().clone()) else {
+            return;
+        };
+        if snapshot.current_file.is_none()
+            || snapshot.error.is_some()
+            || snapshot.phase() == PlaybackPhase::Idle
+        {
+            return;
+        }
+
+        let position = snapshot.time_pos.unwrap_or(0.0).max(0.0);
+        let duration = snapshot.duration;
+        let ended = snapshot.ended || snapshot.phase() == PlaybackPhase::Ended;
+        let finished = ended || duration.is_some_and(|value| is_finished(position, value));
+        let delta = (position - self.last_saved_position).abs();
+        if !force && !finished && delta < 0.9 {
+            return;
+        }
+
+        let Some(library) = &self.library else {
+            return;
+        };
+        let result = if finished {
+            library.mark_finished(media_id, duration)
+        } else {
+            library.save_position(media_id, position, duration)
+        };
+        match result {
+            Ok(()) => {
+                self.last_saved_position = position;
+                self.last_saved_at = Instant::now();
+                self.library_dirty = true;
             }
-            PlayerAction::Seek(seconds) => {
+            Err(error) => {
+                self.notice = Some(format!("Could not save playback progress: {error}"));
+            }
+        }
+    }
+
+    fn track_playback(&mut self, ctx: &egui::Context) {
+        let Some(snapshot) = self.player.as_ref().map(|player| player.snapshot().clone()) else {
+            return;
+        };
+        let phase = snapshot.phase();
+        let previous = self.last_phase;
+
+        if phase != previous {
+            match (previous, phase) {
+                (PlaybackPhase::Loading, PlaybackPhase::Playing | PlaybackPhase::Paused) => {
+                    // Duration is known now; store it together with the starting position.
+                    self.persist_current(true);
+                }
+                (PlaybackPhase::Playing, PlaybackPhase::Paused) => {
+                    self.persist_current(true);
+                }
+                (_, PlaybackPhase::Ended) => {
+                    self.persist_current(true);
+                    if self.next_queue_index().is_some() {
+                        self.pending_advance = Some(Instant::now() + AUTO_ADVANCE_DELAY);
+                    }
+                }
+                (
+                    PlaybackPhase::Ended,
+                    PlaybackPhase::Loading | PlaybackPhase::Playing | PlaybackPhase::Paused,
+                ) => {
+                    // Seeking back from the finished state counts as rewatching.
+                    if let (Some(library), Some(media_id)) =
+                        (&self.library, self.current_media_id())
+                    {
+                        let _ = library
+                            .begin_playback(media_id, snapshot.time_pos.unwrap_or(0.0).max(0.0));
+                        self.library_dirty = true;
+                    }
+                }
+                _ => {}
+            }
+            self.last_phase = phase;
+        }
+
+        if matches!(
+            phase,
+            PlaybackPhase::Playing | PlaybackPhase::Paused | PlaybackPhase::Loading
+        ) && self.last_saved_at.elapsed() >= PROGRESS_SAVE_INTERVAL
+        {
+            self.persist_current(false);
+        }
+
+        if let Some(deadline) = self.pending_advance {
+            if Instant::now() >= deadline {
+                self.pending_advance = None;
+                if let Some(next) = self.next_queue_index() {
+                    self.play_queue_index(next, false);
+                }
+            } else {
+                ctx.request_repaint_after(
+                    deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(Duration::from_millis(100)),
+                );
+            }
+        }
+    }
+
+    // ----- Actions ---------------------------------------------------------
+
+    fn apply_action(&mut self, action: Action, ctx: &egui::Context) {
+        match action {
+            Action::TogglePause => self.toggle_play_pause(),
+            Action::Replay { from_start } => self.replay_current(from_start),
+            Action::Stop => self.stop_playback(),
+            Action::Seek(seconds) => {
                 self.seek_preview = None;
                 if let Some(player) = self.player.as_mut() {
                     player.seek_absolute(seconds);
                 }
             }
-            PlayerAction::SeekBy(delta) => {
-                if let Some(player) = self.player.as_mut() {
-                    player.seek_by(delta);
-                }
-            }
-            PlayerAction::SetVolume(volume) => {
+            Action::SetVolume(volume) => {
                 if let Some(player) = self.player.as_mut() {
                     player.set_volume(volume);
                 }
             }
-            PlayerAction::SetSpeed(speed) => {
+            Action::SetSpeed(speed) => {
                 if let Some(player) = self.player.as_mut() {
                     player.set_speed(speed);
                 }
             }
-            PlayerAction::ToggleMute => {
+            Action::ToggleMute => {
                 if let Some(player) = self.player.as_mut() {
                     player.toggle_mute();
                 }
             }
-            PlayerAction::ToggleFullscreen => self.toggle_fullscreen(ctx),
-            PlayerAction::OpenDialog => self.choose_file(),
+            Action::ToggleFullscreen => self.toggle_fullscreen(ctx),
+            Action::OpenFileDialog => self.choose_file(),
+            Action::AddFolderDialog => self.choose_folder(),
+            Action::RetryLibrary => {
+                self.initialize_library();
+                self.apply_saved_settings();
+                self.sync_library();
+            }
+            Action::Next => self.go_next(),
+            Action::Previous => self.go_previous(),
+            Action::PlayQueueIndex(index) => self.play_queue_index(index, false),
+            Action::OpenPlaylist(playlist_id) => self.open_playlist(playlist_id),
+            Action::ClosePlaylist => {
+                self.selected_playlist = None;
+                self.confirm_remove = None;
+                self.sync_library();
+            }
+            Action::RescanPlaylist(playlist_id) => self.rescan_playlist(playlist_id),
+            Action::AskRemovePlaylist(playlist_id) => self.confirm_remove = Some(playlist_id),
+            Action::CancelRemovePlaylist => self.confirm_remove = None,
+            Action::RemovePlaylist(playlist_id) => self.remove_playlist(playlist_id),
+            Action::PlayItem {
+                playlist_id,
+                media_id,
+                from_start,
+            } => self.play_from_playlist(playlist_id, media_id, from_start),
+            Action::PlayContinue {
+                playlist_id,
+                media_id,
+            } => self.play_continue(playlist_id, media_id),
+            Action::PlayAll(playlist_id) => self.play_all(playlist_id),
+            Action::ToggleWatched { media_id, watched } => self.toggle_watched(media_id, watched),
         }
-        let _ = gl;
+    }
+
+    fn run_actions(&mut self, actions: Vec<Action>, ctx: &egui::Context) {
+        if actions.is_empty() {
+            return;
+        }
+        for action in actions {
+            self.apply_action(action, ctx);
+        }
+        self.sync_library();
+        ctx.request_repaint();
     }
 
     fn toggle_fullscreen(&mut self, ctx: &egui::Context) {
@@ -257,7 +893,7 @@ impl ElyApp {
                 self.open_path(path);
                 if count > 1 {
                     self.notice = Some(format!(
-                        "Opened the first of {count} dropped files. Folder and multi-file queues are next."
+                        "Opened the first of {count} dropped items. Drop one folder at a time to build its playlist."
                     ));
                 }
             }
@@ -281,7 +917,7 @@ impl ElyApp {
             return;
         }
 
-        if ctx.egui_wants_keyboard_input() || self.player.is_none() {
+        if ctx.egui_wants_keyboard_input() {
             return;
         }
 
@@ -302,7 +938,7 @@ impl ElyApp {
                 .collect()
         });
 
-        for (key, modifiers, repeat) in keys {
+        for &(key, modifiers, repeat) in &keys {
             if modifiers.ctrl || modifiers.command || modifiers.alt {
                 continue;
             }
@@ -312,14 +948,25 @@ impl ElyApp {
                         self.set_fullscreen(ctx, false);
                     }
                 }
-                egui::Key::F11 => {
-                    if !repeat {
-                        self.toggle_fullscreen(ctx);
-                    }
+                egui::Key::F11 | egui::Key::F if !repeat => {
+                    self.toggle_fullscreen(ctx);
                 }
+                _ => {}
+            }
+        }
+
+        if self.player.is_none() {
+            return;
+        }
+
+        for &(key, modifiers, repeat) in &keys {
+            if modifiers.ctrl || modifiers.command || modifiers.alt {
+                continue;
+            }
+            match key {
                 egui::Key::Space | egui::Key::K => {
-                    if !repeat && let Some(player) = self.player.as_mut() {
-                        player.toggle_pause();
+                    if !repeat {
+                        self.toggle_play_pause();
                     }
                 }
                 egui::Key::ArrowLeft => {
@@ -347,11 +994,6 @@ impl ElyApp {
                         player.toggle_mute();
                     }
                 }
-                egui::Key::F => {
-                    if !repeat {
-                        self.toggle_fullscreen(ctx);
-                    }
-                }
                 egui::Key::OpenBracket => {
                     if let Some(player) = self.player.as_mut() {
                         player.adjust_speed(-0.1);
@@ -360,6 +1002,16 @@ impl ElyApp {
                 egui::Key::CloseBracket => {
                     if let Some(player) = self.player.as_mut() {
                         player.adjust_speed(0.1);
+                    }
+                }
+                egui::Key::P => {
+                    if !repeat {
+                        self.go_previous();
+                    }
+                }
+                egui::Key::N => {
+                    if !repeat {
+                        self.go_next();
                     }
                 }
                 egui::Key::Home => {
@@ -423,23 +1075,23 @@ impl ElyApp {
             egui::StrokeKind::Inside,
         );
         painter.text(
-            rect.center() - egui::vec2(0.0, 18.0),
+            rect.center() - vec2(0.0, 18.0),
             Align2::CENTER_CENTER,
             icon::FILM_STRIP,
             FontId::new(54.0, FontFamily::Proportional),
             theme::ACCENT,
         );
         painter.text(
-            rect.center() + egui::vec2(0.0, 40.0),
+            rect.center() + vec2(0.0, 40.0),
             Align2::CENTER_CENTER,
             "Drop to play",
             FontId::new(26.0, FontFamily::Proportional),
             theme::TEXT,
         );
         painter.text(
-            rect.center() + egui::vec2(0.0, 74.0),
+            rect.center() + vec2(0.0, 74.0),
             Align2::CENTER_CENTER,
-            "Video or audio · folder queues are coming next",
+            "A media file plays now · a folder becomes a playlist",
             FontId::new(13.5, FontFamily::Proportional),
             theme::TEXT_MUTED,
         );
@@ -489,8 +1141,11 @@ impl eframe::App for ElyApp {
         if let Some(player) = self.player.as_mut() {
             player.pump();
         }
+        self.track_playback(&ctx);
+        self.persist_settings_if_changed(false);
         self.handle_input(&ctx);
         self.sync_window_title(&ctx);
+        self.sync_library();
 
         let active = self
             .player
@@ -499,7 +1154,7 @@ impl eframe::App for ElyApp {
 
         if !self.fullscreen {
             egui::Panel::left("sidebar")
-                .exact_size(212.0)
+                .exact_size(218.0)
                 .frame(
                     egui::Frame::new()
                         .fill(theme::PANEL)
@@ -531,6 +1186,8 @@ impl eframe::App for ElyApp {
     }
 
     fn on_exit(&mut self, gl: Option<&glow::Context>) {
+        self.persist_current(true);
+        self.persist_settings_if_changed(true);
         if let Some(gl) = gl
             && let Ok(mut state) = self.render.lock()
         {
@@ -547,9 +1204,9 @@ impl ElyApp {
             ui.painter().rect_filled(rect, 10.0, theme::ACCENT);
             let c = rect.center();
             let tri = vec![
-                c + egui::vec2(-4.5, -7.5),
-                c + egui::vec2(7.5, 0.0),
-                c + egui::vec2(-4.5, 7.5),
+                c + vec2(-4.5, -7.5),
+                c + vec2(7.5, 0.0),
+                c + vec2(-4.5, 7.5),
             ];
             ui.painter().add(egui::Shape::convex_polygon(
                 tri,
@@ -567,7 +1224,7 @@ impl ElyApp {
             });
         });
 
-        ui.add_space(28.0);
+        ui.add_space(26.0);
         nav_item(ui, &mut self.section, Section::Home, icon::HOUSE, "Home");
         nav_item(
             ui,
@@ -583,6 +1240,45 @@ impl ElyApp {
             icon::GEAR_SIX,
             "Settings",
         );
+
+        if !self.playlists.is_empty() {
+            ui.add_space(16.0);
+            ui.label(RichText::new("FOLDERS").size(9.5).color(theme::TEXT_FAINT));
+            ui.add_space(2.0);
+            let playlists: Vec<(i64, String)> = self
+                .playlists
+                .iter()
+                .take(6)
+                .map(|playlist| (playlist.id, playlist.name.clone()))
+                .collect();
+            let mut open = None;
+            for (id, name) in playlists {
+                let selected =
+                    self.section == Section::Playlists && self.selected_playlist == Some(id);
+                let text = format!("{}  {}", icon::FOLDER, truncate_chars(&name, 19));
+                let response = ui.add(
+                    egui::Button::new(RichText::new(text).size(12.5).color(if selected {
+                        theme::TEXT
+                    } else {
+                        theme::TEXT_MUTED
+                    }))
+                    .fill(if selected {
+                        theme::ACCENT_SOFT
+                    } else {
+                        Color32::TRANSPARENT
+                    })
+                    .stroke(Stroke::NONE)
+                    .corner_radius(8)
+                    .min_size(Vec2::new(ui.available_width(), 28.0)),
+                );
+                if response.clicked() {
+                    open = Some(id);
+                }
+            }
+            if let Some(id) = open {
+                self.open_playlist(id);
+            }
+        }
 
         ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
             let (label, color) = if self.player.is_some() {
@@ -617,102 +1313,142 @@ impl ElyApp {
         if snapshot.phase() == PlaybackPhase::Idle {
             self.idle_home(ui);
         } else {
-            self.player_view(ui, &snapshot, gl);
+            self.player_view(ui, &snapshot);
         }
     }
 
     fn idle_home(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("Home").size(30.0).strong());
-        ui.add_space(6.0);
-        ui.label(
-            RichText::new("A lightweight native player powered by mpv.")
-                .size(15.0)
-                .color(theme::TEXT_MUTED),
-        );
-        ui.add_space(20.0);
-        self.notice_banner(ui);
-
-        let mut open = false;
-        egui::Frame::new()
-            .fill(theme::SURFACE)
-            .stroke(Stroke::new(1.0, theme::BORDER))
-            .corner_radius(16)
-            .inner_margin(egui::Margin::symmetric(36, 28))
+        let mut actions: Vec<Action> = Vec::new();
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.vertical_centered(|ui| {
-                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(70.0), Sense::hover());
-                    ui.painter().circle_filled(rect.center(), 35.0, theme::ACCENT_SOFT);
-                    ui.painter().text(
-                        rect.center(),
-                        Align2::CENTER_CENTER,
-                        icon::FILM_STRIP,
-                        FontId::new(34.0, FontFamily::Proportional),
-                        theme::ACCENT,
-                    );
-                    ui.add_space(14.0);
-                    ui.label(
-                        RichText::new("Your screen is hungry")
-                            .size(26.0)
-                            .strong(),
-                    );
-                    ui.add_space(6.0);
-                    ui.label(
-                        RichText::new(
-                            "Open a video or audio file to start watching. mpv handles the hard formats.",
-                        )
-                        .size(14.5)
+                ui.label(RichText::new("Home").size(30.0).strong());
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("A lightweight native player powered by mpv.")
+                        .size(15.0)
                         .color(theme::TEXT_MUTED),
-                    );
+                );
+                ui.add_space(18.0);
+                self.notice_banner(ui);
+
+                if let Some(error) = self.library_error.clone() {
+                    library_error_card(ui, &error, &mut actions);
+                    ui.add_space(16.0);
+                }
+
+                egui::Frame::new()
+                    .fill(theme::SURFACE)
+                    .stroke(Stroke::new(1.0, theme::BORDER))
+                    .corner_radius(16)
+                    .inner_margin(egui::Margin::symmetric(32, 26))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.vertical_centered(|ui| {
+                            let (rect, _) =
+                                ui.allocate_exact_size(Vec2::splat(64.0), Sense::hover());
+                            ui.painter().circle_filled(rect.center(), 32.0, theme::ACCENT_SOFT);
+                            ui.painter().text(
+                                rect.center(),
+                                Align2::CENTER_CENTER,
+                                icon::FILM_STRIP,
+                                FontId::new(31.0, FontFamily::Proportional),
+                                theme::ACCENT,
+                            );
+                            ui.add_space(10.0);
+                            ui.label(RichText::new("Your screen is hungry").size(25.0).strong());
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(
+                                    "Open a file, or add a folder to turn it into a playlist with resume and watched tracking.",
+                                )
+                                .size(14.0)
+                                .color(theme::TEXT_MUTED),
+                            );
+                            ui.add_space(16.0);
+                            ui.horizontal(|ui| {
+                                let total = 302.0;
+                                ui.add_space(((ui.available_width() - total) * 0.5).max(0.0));
+                                if primary_action_button(ui, "Open file", icon::FOLDER_OPEN)
+                                    .clicked()
+                                {
+                                    actions.push(Action::OpenFileDialog);
+                                }
+                                if secondary_action_button(ui, "Add folder", icon::FOLDER_PLUS)
+                                    .clicked()
+                                {
+                                    actions.push(Action::AddFolderDialog);
+                                }
+                            });
+                            ui.add_space(12.0);
+                            ui.label(
+                                RichText::new(
+                                    "Space  Play / pause    ← →  Seek    ↑ ↓  Volume    F  Fullscreen",
+                                )
+                                .size(11.5)
+                                .color(theme::TEXT_FAINT),
+                            );
+                        });
+                    });
+
+                if !self.continue_items.is_empty() {
+                    ui.add_space(22.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Continue watching").size(19.0).strong());
+                        ui.label(
+                            RichText::new("Pick up where you left off")
+                                .size(12.5)
+                                .color(theme::TEXT_MUTED),
+                        );
+                    });
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        for item in &self.continue_items {
+                            if continue_card(ui, item).clicked() {
+                                actions.push(Action::PlayContinue {
+                                    playlist_id: item.playlist_id,
+                                    media_id: item.media_id,
+                                });
+                            }
+                        }
+                    });
+                }
+
+                if !self.playlists.is_empty() {
                     ui.add_space(20.0);
-                    if accent_button(ui, "Open file", icon::FOLDER_OPEN).clicked() {
-                        open = true;
-                    }
-                    ui.add_space(12.0);
-                    ui.label(
-                        RichText::new(
-                            "Space  Play / pause    ← →  Seek    ↑ ↓  Volume    F  Fullscreen",
-                        )
-                        .size(11.5)
-                        .color(theme::TEXT_FAINT),
-                    );
-                });
+                    ui.label(RichText::new("Folders").size(15.0).strong());
+                    ui.add_space(2.0);
+                    ui.horizontal_wrapped(|ui| {
+                        for playlist in &self.playlists {
+                            let label = format!(
+                                "{}  {}  ·  {}",
+                                icon::FOLDER,
+                                playlist.name,
+                                playlist.item_count
+                            );
+                            let response = ui.add(
+                                egui::Button::new(
+                                    RichText::new(label)
+                                        .size(12.5)
+                                        .color(theme::TEXT_MUTED),
+                                )
+                                .fill(theme::PANEL)
+                                .stroke(Stroke::new(1.0, theme::BORDER))
+                                .corner_radius(18)
+                                .min_size(Vec2::new(0.0, 32.0)),
+                            );
+                            if response.clicked() {
+                                actions.push(Action::OpenPlaylist(playlist.id));
+                            }
+                        }
+                    });
+                }
             });
-
-        ui.add_space(20.0);
-        ui.columns(3, |columns| {
-            feature_card(
-                &mut columns[0],
-                icon::FOLDER_OPEN,
-                "Folder playlists",
-                "Queue a whole folder, then pick up where you left off.",
-            );
-            feature_card(
-                &mut columns[1],
-                icon::EQUALIZER,
-                "Multitrack audio",
-                "Mix multiple audio tracks together with per-track toggles.",
-            );
-            feature_card(
-                &mut columns[2],
-                icon::CLOCK_COUNTER_CLOCKWISE,
-                "Watched tracking",
-                "Resume in-progress files and keep a clean Continue Watching row.",
-            );
-        });
-
-        if open {
-            self.choose_file();
-        }
+        self.run_actions(actions, ui.ctx());
     }
 
-    fn player_view(
-        &mut self,
-        ui: &mut egui::Ui,
-        snapshot: &PlayerSnapshot,
-        gl: Option<&glow::Context>,
-    ) {
-        let mut actions: Vec<PlayerAction> = Vec::new();
+    fn player_view(&mut self, ui: &mut egui::Ui, snapshot: &PlayerSnapshot) {
+        let mut actions: Vec<Action> = Vec::new();
         let title = snapshot
             .media_title
             .clone()
@@ -729,25 +1465,47 @@ impl ElyApp {
         } else {
             icon::MUSIC_NOTES
         };
+        let prev_index = self.previous_queue_index();
+        let next_index = self.next_queue_index();
+        let queue_info = match (&self.queue_source, self.queue_index) {
+            (Some((_, name)), Some(index)) if !self.queue.is_empty() => {
+                format!("{name}  ·  {} of {}", index + 1, self.queue.len())
+            }
+            _ => "Single file".to_owned(),
+        };
 
-        let reserve = 255.0;
+        let reserve = 214.0;
         ui.horizontal(|ui| {
-            let title_width = (ui.available_width() - reserve).max(120.0);
-            ui.add_sized(
-                [title_width, 32.0],
-                egui::Label::new(
-                    RichText::new(format!("{type_icon}  {title}"))
-                        .size(18.0)
-                        .strong(),
-                )
-                .truncate(),
+            let title_width = (ui.available_width() - reserve).max(140.0);
+            ui.allocate_ui_with_layout(
+                Vec2::new(title_width, 46.0),
+                Layout::top_down(Align::Min),
+                |ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("{type_icon}  {title}"))
+                                .size(18.0)
+                                .strong(),
+                        )
+                        .truncate(),
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(queue_info)
+                                .size(11.5)
+                                .color(theme::TEXT_FAINT),
+                        )
+                        .truncate(),
+                    );
+                },
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if surface_button(ui, "Stop", icon::STOP).clicked() {
-                    actions.push(PlayerAction::Stop);
+                    actions.push(Action::Stop);
                 }
                 if surface_button(ui, "Open file", icon::FOLDER_OPEN).clicked() {
-                    actions.push(PlayerAction::OpenDialog);
+                    actions.push(Action::OpenFileDialog);
                 }
             });
         });
@@ -760,14 +1518,14 @@ impl ElyApp {
         let (stage_rect, stage_response) = ui.allocate_exact_size(stage_size, Sense::click());
 
         if stage_response.double_clicked() {
-            actions.push(PlayerAction::ToggleFullscreen);
+            actions.push(Action::ToggleFullscreen);
         } else if stage_response.clicked()
             && matches!(
                 snapshot.phase(),
                 PlaybackPhase::Playing | PlaybackPhase::Paused | PlaybackPhase::Loading
             )
         {
-            actions.push(PlayerAction::TogglePause);
+            actions.push(Action::TogglePause);
         }
         if stage_response.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -802,7 +1560,10 @@ impl ElyApp {
                 loading_overlay(ui, stage_rect, &title);
             }
             PlaybackPhase::Ended => {
-                ended_overlay(ui, stage_rect, snapshot, &mut actions);
+                let next = next_index
+                    .and_then(|index| self.queue.get(index))
+                    .map(|entry| entry.title.as_str());
+                ended_overlay(ui, stage_rect, snapshot, next, next_index, &mut actions);
             }
             PlaybackPhase::Error => {
                 error_overlay(ui, stage_rect, snapshot, &mut actions);
@@ -818,28 +1579,33 @@ impl ElyApp {
             .corner_radius(14)
             .inner_margin(egui::Margin::symmetric(18, 14))
             .show(ui, |ui| {
-                self.transport_controls(ui, snapshot, &mut seek_preview, &mut actions);
+                self.transport_controls(
+                    ui,
+                    snapshot,
+                    &mut seek_preview,
+                    prev_index,
+                    next_index,
+                    &mut actions,
+                );
             });
         self.seek_preview = seek_preview;
 
-        for action in actions {
-            self.apply_player_action(action, ui.ctx(), gl);
-        }
+        self.run_actions(actions, ui.ctx());
     }
 
     fn audio_stage(&self, ui: &mut egui::Ui, rect: Rect, snapshot: &PlayerSnapshot) {
         let painter = ui.painter();
         let center = rect.center();
-        painter.circle_filled(center - egui::vec2(0.0, 62.0), 42.0, theme::ACCENT_SOFT);
+        painter.circle_filled(center - vec2(0.0, 62.0), 42.0, theme::ACCENT_SOFT);
         painter.text(
-            center - egui::vec2(0.0, 62.0),
+            center - vec2(0.0, 62.0),
             Align2::CENTER_CENTER,
             icon::MUSIC_NOTES,
             FontId::new(38.0, FontFamily::Proportional),
             theme::ACCENT,
         );
         painter.text(
-            center + egui::vec2(0.0, 10.0),
+            center + vec2(0.0, 10.0),
             Align2::CENTER_CENTER,
             "Audio playback",
             FontId::new(19.0, FontFamily::Proportional),
@@ -872,7 +1638,7 @@ impl ElyApp {
             })
             .unwrap_or_else(|| "Playing through mpv".to_owned());
         painter.text(
-            center + egui::vec2(0.0, 38.0),
+            center + vec2(0.0, 38.0),
             Align2::CENTER_CENTER,
             detail,
             FontId::new(13.0, FontFamily::Proportional),
@@ -881,11 +1647,13 @@ impl ElyApp {
     }
 
     fn transport_controls(
-        &mut self,
+        &self,
         ui: &mut egui::Ui,
         snapshot: &PlayerSnapshot,
         seek_preview: &mut Option<f64>,
-        actions: &mut Vec<PlayerAction>,
+        prev_index: Option<usize>,
+        next_index: Option<usize>,
+        actions: &mut Vec<Action>,
     ) {
         let duration = snapshot.duration.unwrap_or(0.0);
         let position = seek_preview
@@ -901,7 +1669,7 @@ impl ElyApp {
 
         ui.horizontal(|ui| {
             ui.add_sized(
-                [54.0, 18.0],
+                [50.0, 18.0],
                 egui::Label::new(
                     RichText::new(format_time(position))
                         .monospace()
@@ -913,10 +1681,10 @@ impl ElyApp {
             if let Some(fraction) =
                 seek_bar(ui, bar_width, fraction as f32, seek_enabled, seek_preview)
             {
-                actions.push(PlayerAction::Seek(f64::from(fraction) * duration));
+                actions.push(Action::Seek(f64::from(fraction) * duration));
             }
             ui.add_sized(
-                [54.0, 18.0],
+                [50.0, 18.0],
                 egui::Label::new(
                     RichText::new(if duration > 0.0 {
                         format_time(duration)
@@ -932,41 +1700,51 @@ impl ElyApp {
 
         ui.add_space(5.0);
         ui.horizontal(|ui| {
-            let play_icon =
-                if snapshot.paused || snapshot.ended || snapshot.phase() == PlaybackPhase::Error {
-                    icon::PLAY
-                } else {
-                    icon::PAUSE
-                };
-            let play_tooltip = if snapshot.ended || snapshot.phase() == PlaybackPhase::Error {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let ended = snapshot.ended || snapshot.phase() == PlaybackPhase::Ended;
+            let error = snapshot.phase() == PlaybackPhase::Error;
+            let play_icon = if snapshot.paused || ended || error {
+                icon::PLAY
+            } else {
+                icon::PAUSE
+            };
+            let play_tooltip = if ended || error {
                 "Replay (Space)"
             } else if snapshot.paused {
                 "Play (Space)"
             } else {
                 "Pause (Space)"
             };
-            if primary_button(ui, play_icon, 46.0, play_tooltip) {
-                actions.push(PlayerAction::TogglePause);
+            if primary_button(ui, play_icon, 44.0, play_tooltip) {
+                actions.push(Action::TogglePause);
             }
-            ui.add_space(2.0);
-            if icon_button(ui, icon::SKIP_BACK, 34.0, "Back 5 seconds (←)", true, None) {
-                actions.push(PlayerAction::SeekBy(-5.0));
+            let can_previous =
+                prev_index.is_some() || snapshot.time_pos.unwrap_or(0.0) > 3.0 || ended;
+            if icon_button(
+                ui,
+                icon::SKIP_BACK,
+                32.0,
+                "Previous / restart (P)",
+                can_previous,
+                None,
+            ) {
+                actions.push(Action::Previous);
             }
             if icon_button(
                 ui,
                 icon::SKIP_FORWARD,
-                34.0,
-                "Forward 5 seconds (→)",
-                true,
+                32.0,
+                "Next (N)",
+                next_index.is_some(),
                 None,
             ) {
-                actions.push(PlayerAction::SeekBy(5.0));
+                actions.push(Action::Next);
             }
-            if icon_button(ui, icon::STOP, 34.0, "Stop", true, None) {
-                actions.push(PlayerAction::Stop);
+            if icon_button(ui, icon::STOP, 32.0, "Stop", true, None) {
+                actions.push(Action::Stop);
             }
 
-            ui.add_space(12.0);
+            ui.add_space(8.0);
             let mute_icon = if snapshot.mute || snapshot.volume <= 0.0 {
                 icon::SPEAKER_SLASH
             } else if snapshot.volume < 50.0 {
@@ -977,7 +1755,7 @@ impl ElyApp {
             if icon_button(
                 ui,
                 mute_icon,
-                32.0,
+                30.0,
                 if snapshot.mute {
                     "Unmute (M)"
                 } else {
@@ -990,20 +1768,20 @@ impl ElyApp {
                     theme::TEXT_MUTED
                 }),
             ) {
-                actions.push(PlayerAction::ToggleMute);
+                actions.push(Action::ToggleMute);
             }
             let mut volume = snapshot.volume as f32;
             let volume_response = ui.add_sized(
-                [112.0, 20.0],
+                [96.0, 20.0],
                 egui::Slider::new(&mut volume, 0.0..=130.0)
                     .show_value(false)
                     .trailing_fill(true),
             );
             if volume_response.changed() {
-                actions.push(PlayerAction::SetVolume(f64::from(volume)));
+                actions.push(Action::SetVolume(f64::from(volume)));
             }
             ui.add_sized(
-                [42.0, 18.0],
+                [40.0, 18.0],
                 egui::Label::new(
                     RichText::new(format!("{:.0}%", snapshot.volume))
                         .size(11.5)
@@ -1019,7 +1797,7 @@ impl ElyApp {
                     } else {
                         icon::ARROWS_OUT
                     },
-                    34.0,
+                    32.0,
                     if self.fullscreen {
                         "Exit fullscreen (Esc)"
                     } else {
@@ -1028,16 +1806,16 @@ impl ElyApp {
                     true,
                     None,
                 ) {
-                    actions.push(PlayerAction::ToggleFullscreen);
+                    actions.push(Action::ToggleFullscreen);
                 }
-                ui.add_space(6.0);
+                ui.add_space(2.0);
 
                 let mut chosen_speed = None;
                 egui::ComboBox::from_id_salt("ely-speed")
                     .selected_text(
                         RichText::new(format!("{}×", format_speed(snapshot.speed))).size(12.5),
                     )
-                    .width(72.0)
+                    .width(62.0)
                     .show_ui(ui, |ui| {
                         for speed in [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 3.0] {
                             let selected = (snapshot.speed - speed).abs() < 0.005;
@@ -1050,7 +1828,7 @@ impl ElyApp {
                         }
                     });
                 if let Some(speed) = chosen_speed {
-                    actions.push(PlayerAction::SetSpeed(speed));
+                    actions.push(Action::SetSpeed(speed));
                 }
                 ui.label(
                     RichText::new(icon::SPEEDOMETER)
@@ -1113,208 +1891,553 @@ impl ElyApp {
             self.initialize_engine(gl);
         }
     }
+}
 
+impl ElyApp {
     fn playlists(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("Playlists").size(30.0).strong());
-        ui.add_space(6.0);
-        ui.label(
-            RichText::new("Folders become playlists in the next milestone.")
-                .size(15.0)
-                .color(theme::TEXT_MUTED),
-        );
-        ui.add_space(26.0);
-        egui::Frame::new()
-            .fill(theme::SURFACE)
-            .stroke(Stroke::new(1.0, theme::BORDER))
-            .corner_radius(16)
-            .inner_margin(egui::Margin::same(28))
+        let mut actions: Vec<Action> = Vec::new();
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(icon::PLAYLIST)
-                            .size(30.0)
-                            .color(theme::ACCENT),
+                let selected = self
+                    .selected_playlist
+                    .filter(|id| self.playlists.iter().any(|playlist| playlist.id == *id));
+                if let Some(id) = selected {
+                    self.playlist_detail(ui, id, &mut actions);
+                } else {
+                    self.playlists_overview(ui, &mut actions);
+                }
+            });
+        self.run_actions(actions, ui.ctx());
+    }
+
+    fn playlists_overview(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        ui.horizontal(|ui| {
+            let title_width = (ui.available_width() - 170.0).max(160.0);
+            ui.allocate_ui_with_layout(
+                Vec2::new(title_width, 56.0),
+                Layout::top_down(Align::Min),
+                |ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.label(RichText::new("Playlists").size(30.0).strong());
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "Each folder becomes an ordered playlist. Nested folders are included.",
+                            )
+                            .size(13.5)
+                            .color(theme::TEXT_MUTED),
+                        )
+                        .truncate(),
                     );
-                    ui.vertical(|ui| {
-                        ui.label(RichText::new("Folder queues are on the way").size(19.0).strong());
+                },
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if accent_button(ui, "Add folder", icon::FOLDER_PLUS).clicked() {
+                    actions.push(Action::AddFolderDialog);
+                }
+            });
+        });
+        ui.add_space(12.0);
+        self.notice_banner(ui);
+
+        if let Some(error) = self.library_error.clone() {
+            library_error_card(ui, &error, actions);
+            return;
+        }
+        if self.library.is_none() {
+            return;
+        }
+
+        if self.playlists.is_empty() {
+            egui::Frame::new()
+                .fill(theme::SURFACE)
+                .stroke(Stroke::new(1.0, theme::BORDER))
+                .corner_radius(16)
+                .inner_margin(egui::Margin::symmetric(36, 34))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.vertical_centered(|ui| {
+                        let (rect, _) = ui.allocate_exact_size(Vec2::splat(64.0), Sense::hover());
+                        ui.painter()
+                            .circle_filled(rect.center(), 32.0, theme::ACCENT_SOFT);
+                        ui.painter().text(
+                            rect.center(),
+                            Align2::CENTER_CENTER,
+                            icon::FOLDER_PLUS,
+                            FontId::new(30.0, FontFamily::Proportional),
+                            theme::ACCENT,
+                        );
+                        ui.add_space(12.0);
+                        ui.label(RichText::new("No folders yet").size(22.0).strong());
+                        ui.add_space(4.0);
                         ui.label(
                             RichText::new(
-                                "Open a folder, play its files in order, and keep watched state per item. The current build plays one file at a time.",
+                                "Add a folder and ELY turns every video and audio file inside into a playlist. Nested folders are scanned too.",
                             )
                             .size(13.5)
                             .color(theme::TEXT_MUTED),
                         );
+                        ui.add_space(16.0);
+                        if accent_button(ui, "Add folder", icon::FOLDER_PLUS).clicked() {
+                            actions.push(Action::AddFolderDialog);
+                        }
                     });
+                });
+            return;
+        }
+
+        let playlists = self.playlists.clone();
+        let confirm_remove = self.confirm_remove;
+        for playlist in &playlists {
+            folder_card(ui, playlist, confirm_remove == Some(playlist.id), actions);
+        }
+    }
+
+    fn playlist_detail(&mut self, ui: &mut egui::Ui, playlist_id: i64, actions: &mut Vec<Action>) {
+        let Some(summary) = self
+            .playlists
+            .iter()
+            .find(|playlist| playlist.id == playlist_id)
+            .cloned()
+        else {
+            return;
+        };
+
+        ui.horizontal(|ui| {
+            if surface_button(ui, "All playlists", icon::ARROW_LEFT).clicked() {
+                actions.push(Action::ClosePlaylist);
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if accent_button(ui, "Play all", icon::PLAY).clicked() {
+                    actions.push(Action::PlayAll(playlist_id));
+                }
+                if icon_button(ui, icon::TRASH, 34.0, "Remove playlist", true, None) {
+                    actions.push(Action::AskRemovePlaylist(playlist_id));
+                }
+                if icon_button(ui, icon::ARROW_CLOCKWISE, 34.0, "Rescan folder", true, None) {
+                    actions.push(Action::RescanPlaylist(playlist_id));
+                }
+            });
+        });
+        ui.add_space(14.0);
+
+        ui.add(egui::Label::new(RichText::new(&summary.name).size(27.0).strong()).wrap());
+        ui.add_space(2.0);
+        ui.add(
+            egui::Label::new(
+                RichText::new(summary.path.display().to_string())
+                    .size(12.0)
+                    .color(theme::TEXT_FAINT),
+            )
+            .truncate(),
+        );
+        ui.add_space(8.0);
+
+        let watched_fraction = if summary.item_count > 0 {
+            summary.watched_count as f32 / summary.item_count as f32
+        } else {
+            0.0
+        };
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(format!(
+                    "{} {}  ·  {} watched",
+                    summary.item_count,
+                    if summary.item_count == 1 {
+                        "item"
+                    } else {
+                        "items"
+                    },
+                    summary.watched_count
+                ))
+                .size(12.5)
+                .color(theme::TEXT_MUTED),
+            );
+            let bar_width = (ui.available_width() - 48.0).clamp(60.0, 240.0);
+            progress_bar_ui(ui, bar_width, watched_fraction, theme::SUCCESS);
+            ui.label(
+                RichText::new(format!("{:.0}%", watched_fraction * 100.0))
+                    .size(11.5)
+                    .color(theme::TEXT_FAINT),
+            );
+        });
+        ui.add_space(12.0);
+        self.notice_banner(ui);
+
+        if self.confirm_remove == Some(playlist_id) {
+            let mut remove = false;
+            let mut keep = false;
+            egui::Frame::new()
+                .fill(Color32::from_rgb(43, 25, 30))
+                .stroke(Stroke::new(1.0, Color32::from_rgb(94, 48, 57)))
+                .corner_radius(12)
+                .inner_margin(egui::Margin::symmetric(16, 12))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(icon::WARNING_CIRCLE)
+                                .size(20.0)
+                                .color(theme::DANGER),
+                        );
+                        let text_width = (ui.available_width() - 170.0).max(140.0);
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(text_width, 40.0),
+                            Layout::top_down(Align::Min),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.y = 1.0;
+                                ui.label(
+                                    RichText::new("Remove this playlist from ELY?")
+                                        .size(14.0)
+                                        .strong(),
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(
+                                            "Your files stay on disk. Progress is kept if you add the folder again.",
+                                        )
+                                        .size(11.5)
+                                        .color(theme::TEXT_MUTED),
+                                    )
+                                    .truncate(),
+                                );
+                            },
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if danger_button(ui, "Remove").clicked() {
+                                remove = true;
+                            }
+                            if surface_button(ui, "Keep", icon::X).clicked() {
+                                keep = true;
+                            }
+                        });
+                    });
+                });
+            if remove {
+                actions.push(Action::RemovePlaylist(playlist_id));
+            }
+            if keep {
+                actions.push(Action::CancelRemovePlaylist);
+            }
+            ui.add_space(12.0);
+        }
+
+        if self.playlist_items.is_empty() {
+            egui::Frame::new()
+                .fill(theme::SURFACE)
+                .stroke(Stroke::new(1.0, theme::BORDER))
+                .corner_radius(14)
+                .inner_margin(egui::Margin::symmetric(24, 30))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.vertical_centered(|ui| {
+                        ui.label(
+                            RichText::new(icon::FOLDER_OPEN)
+                                .size(30.0)
+                                .color(theme::TEXT_FAINT),
+                        );
+                        ui.label(
+                            RichText::new("No playable files in this folder")
+                                .size(17.0)
+                                .strong(),
+                        );
+                        ui.add_space(2.0);
+                        ui.label(
+                            RichText::new(
+                                "Add video or audio files to the folder on disk, then rescan.",
+                            )
+                            .size(12.5)
+                            .color(theme::TEXT_MUTED),
+                        );
+                    });
+                });
+            return;
+        }
+
+        let current_media = self.current_media_id();
+        egui::Frame::new()
+            .fill(theme::SURFACE)
+            .stroke(Stroke::new(1.0, theme::BORDER))
+            .corner_radius(14)
+            .inner_margin(egui::Margin::same(8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    for (index, item) in self.playlist_items.iter().enumerate() {
+                        playlist_row(
+                            ui,
+                            index,
+                            item,
+                            playlist_id,
+                            current_media == Some(item.id),
+                            actions,
+                        );
+                    }
                 });
             });
     }
 
     fn settings(&mut self, ui: &mut egui::Ui, gl: Option<&glow::Context>) {
-        ui.label(RichText::new("Settings").size(30.0).strong());
-        ui.add_space(6.0);
-        ui.label(
-            RichText::new("Engine details and playback shortcuts.")
-                .size(15.0)
-                .color(theme::TEXT_MUTED),
-        );
-        ui.add_space(22.0);
-
-        let mut retry = false;
-        egui::Frame::new()
-            .fill(theme::SURFACE)
-            .stroke(Stroke::new(1.0, theme::BORDER))
-            .corner_radius(14)
-            .inner_margin(egui::Margin::same(22))
+        let mut retry_engine = false;
+        let mut retry_library = false;
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(RichText::new("Playback engine").size(18.0).strong());
-                ui.add_space(12.0);
-                if let Some(player) = &self.player {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("●").size(10.0).color(theme::SUCCESS));
-                        ui.label(
-                            RichText::new("libmpv is loaded and ready")
+                ui.label(RichText::new("Settings").size(30.0).strong());
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("Engine details, library storage and playback shortcuts.")
+                        .size(15.0)
+                        .color(theme::TEXT_MUTED),
+                );
+                ui.add_space(20.0);
+                self.notice_banner(ui);
+
+                egui::Frame::new()
+                    .fill(theme::SURFACE)
+                    .stroke(Stroke::new(1.0, theme::BORDER))
+                    .corner_radius(14)
+                    .inner_margin(egui::Margin::same(22))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(RichText::new("Playback engine").size(18.0).strong());
+                        ui.add_space(12.0);
+                        if let Some(player) = &self.player {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("●").size(10.0).color(theme::SUCCESS));
+                                ui.label(
+                                    RichText::new("libmpv is loaded and ready")
+                                        .size(13.0)
+                                        .color(theme::TEXT),
+                                );
+                            });
+                            ui.add_space(10.0);
+                            let (major, minor) = player.client_api_version();
+                            settings_row(
+                                ui,
+                                "libmpv path",
+                                &player.api().library_path.display().to_string(),
+                            );
+                            settings_row(ui, "Client API", &format!("{major}.{minor}"));
+                            settings_row(ui, "Video output", "OpenGL (egui glow callback)");
+                            settings_row(ui, "Audio engine", "mpv (shared audio mixer)");
+                        } else {
+                            ui.label(
+                                RichText::new(
+                                    self.engine_error
+                                        .as_deref()
+                                        .unwrap_or("The engine could not be started."),
+                                )
                                 .size(13.0)
-                                .color(theme::TEXT),
-                        );
+                                .color(theme::DANGER),
+                            );
+                            ui.add_space(12.0);
+                            if accent_button(ui, "Retry engine", icon::ARROW_CLOCKWISE).clicked() {
+                                retry_engine = true;
+                            }
+                        }
                     });
-                    ui.add_space(10.0);
-                    let (major, minor) = player.client_api_version();
-                    settings_row(
-                        ui,
-                        "libmpv path",
-                        &player.api().library_path.display().to_string(),
-                    );
-                    settings_row(ui, "Client API", &format!("{major}.{minor}"));
-                    settings_row(ui, "Video output", "OpenGL (egui glow callback)");
-                    settings_row(ui, "Audio engine", "mpv (shared audio mixer)");
-                } else {
-                    ui.label(
-                        RichText::new(
-                            self.engine_error
-                                .as_deref()
-                                .unwrap_or("The engine could not be started."),
+
+                ui.add_space(16.0);
+                egui::Frame::new()
+                    .fill(theme::SURFACE)
+                    .stroke(Stroke::new(1.0, theme::BORDER))
+                    .corner_radius(14)
+                    .inner_margin(egui::Margin::same(22))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(RichText::new("Library").size(18.0).strong());
+                        ui.add_space(12.0);
+                        if let Some(library) = &self.library {
+                            settings_row(ui, "Database", &library.path().display().to_string());
+                            settings_row(
+                                ui,
+                                "Folders",
+                                &format!("{} playlists", self.playlists.len()),
+                            );
+                            settings_row(
+                                ui,
+                                "In progress",
+                                &format!("{} items", self.continue_items.len()),
+                            );
+                        } else {
+                            ui.label(
+                                RichText::new(
+                                    self.library_error
+                                        .as_deref()
+                                        .unwrap_or("The library could not be opened."),
+                                )
+                                .size(13.0)
+                                .color(theme::DANGER),
+                            );
+                            ui.add_space(12.0);
+                            if accent_button(ui, "Retry library", icon::ARROW_CLOCKWISE).clicked() {
+                                retry_library = true;
+                            }
+                        }
+                    });
+
+                ui.add_space(16.0);
+                egui::Frame::new()
+                    .fill(theme::SURFACE)
+                    .stroke(Stroke::new(1.0, theme::BORDER))
+                    .corner_radius(14)
+                    .inner_margin(egui::Margin::same(22))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(icon::KEYBOARD)
+                                    .size(18.0)
+                                    .color(theme::ACCENT),
+                            );
+                            ui.label(RichText::new("Keyboard shortcuts").size(18.0).strong());
+                        });
+                        ui.add_space(10.0);
+                        egui::Grid::new("ely-shortcuts")
+                            .num_columns(2)
+                            .spacing([32.0, 7.0])
+                            .show(ui, |ui| {
+                                shortcut_row(ui, "Space / K", "Play or pause");
+                                shortcut_row(ui, "← / →", "Seek 5 seconds");
+                                shortcut_row(ui, "Shift + ← / →", "Seek 1 second");
+                                shortcut_row(ui, "↑ / ↓", "Volume up / down");
+                                shortcut_row(ui, "M", "Mute");
+                                shortcut_row(ui, "P / N", "Previous / next in playlist");
+                                shortcut_row(ui, "F / F11", "Fullscreen");
+                                shortcut_row(ui, "Esc", "Exit fullscreen");
+                                shortcut_row(ui, "[ / ]", "Playback speed");
+                                shortcut_row(ui, "Ctrl + O", "Open a file");
+                            });
+                    });
+
+                if let Some(player) = &self.player {
+                    let mut all_logs: Vec<String> =
+                        player.recent_logs().map(str::to_owned).collect();
+                    all_logs.reverse();
+                    let logs: Vec<String> = all_logs.into_iter().take(10).collect();
+                    if !logs.is_empty() {
+                        ui.add_space(16.0);
+                        egui::CollapsingHeader::new(
+                            RichText::new("Recent mpv messages").size(14.0).strong(),
                         )
-                        .size(13.0)
-                        .color(theme::DANGER),
-                    );
-                    ui.add_space(12.0);
-                    if accent_button(ui, "Retry engine", icon::ARROW_CLOCKWISE).clicked() {
-                        retry = true;
+                        .id_salt("ely-mpv-logs")
+                        .show(ui, |ui| {
+                            for line in logs {
+                                ui.label(
+                                    RichText::new(line)
+                                        .monospace()
+                                        .size(11.0)
+                                        .color(theme::TEXT_MUTED),
+                                );
+                            }
+                        });
                     }
                 }
             });
 
-        ui.add_space(16.0);
-        egui::Frame::new()
-            .fill(theme::SURFACE)
-            .stroke(Stroke::new(1.0, theme::BORDER))
-            .corner_radius(14)
-            .inner_margin(egui::Margin::same(22))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(icon::KEYBOARD)
-                            .size(18.0)
-                            .color(theme::ACCENT),
-                    );
-                    ui.label(RichText::new("Keyboard shortcuts").size(18.0).strong());
-                });
-                ui.add_space(10.0);
-                egui::Grid::new("ely-shortcuts")
-                    .num_columns(2)
-                    .spacing([32.0, 7.0])
-                    .show(ui, |ui| {
-                        shortcut_row(ui, "Space / K", "Play or pause");
-                        shortcut_row(ui, "← / →", "Seek 5 seconds");
-                        shortcut_row(ui, "Shift + ← / →", "Seek 1 second");
-                        shortcut_row(ui, "↑ / ↓", "Volume up / down");
-                        shortcut_row(ui, "M", "Mute");
-                        shortcut_row(ui, "F / F11", "Fullscreen");
-                        shortcut_row(ui, "Esc", "Exit fullscreen");
-                        shortcut_row(ui, "[ / ]", "Playback speed");
-                        shortcut_row(ui, "Ctrl + O", "Open a file");
-                    });
-            });
-
-        if let Some(player) = &self.player {
-            let mut all_logs: Vec<String> = player.recent_logs().map(str::to_owned).collect();
-            all_logs.reverse();
-            let logs: Vec<String> = all_logs.into_iter().take(10).collect();
-            ui.add_space(16.0);
-            egui::CollapsingHeader::new(RichText::new("Recent mpv messages").size(14.0).strong())
-                .id_salt("ely-mpv-logs")
-                .show(ui, |ui| {
-                    if logs.is_empty() {
-                        ui.label(
-                            RichText::new("No warnings or errors.")
-                                .size(12.0)
-                                .color(theme::TEXT_FAINT),
-                        );
-                    } else {
-                        for line in logs {
-                            ui.label(
-                                RichText::new(line)
-                                    .monospace()
-                                    .size(11.0)
-                                    .color(theme::TEXT_MUTED),
-                            );
-                        }
-                    }
-                });
-        }
-
-        if retry {
+        if retry_engine {
             self.initialize_engine(gl);
+        }
+        if retry_library {
+            self.initialize_library();
+            self.apply_saved_settings();
+            self.sync_library();
         }
     }
 }
 
-fn startup_media_path() -> Option<PathBuf> {
+fn startup_path() -> Option<PathBuf> {
     std::env::args_os().skip(1).find_map(|arg| {
         let text = arg.to_string_lossy();
         if text.starts_with('-') {
             return None;
         }
         let path = PathBuf::from(arg);
-        path.is_file().then_some(path)
+        (path.is_file() || path.is_dir()).then_some(path)
     })
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_owned();
+    }
+    let mut truncated: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+    truncated.push('…');
+    truncated
 }
 
 fn nav_item(ui: &mut egui::Ui, current: &mut Section, section: Section, glyph: &str, label: &str) {
     let selected = *current == section;
-    let (fill, text_color) = if selected {
-        (theme::ACCENT_SOFT, theme::TEXT)
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 38.0), Sense::click());
+    let hovered = response.hovered();
+    let fill = if selected {
+        theme::ACCENT_SOFT
+    } else if hovered {
+        theme::SURFACE
     } else {
-        (Color32::TRANSPARENT, theme::TEXT_MUTED)
+        Color32::TRANSPARENT
     };
-    let response = egui::Frame::new()
-        .fill(fill)
-        .corner_radius(9)
-        .inner_margin(egui::Margin::symmetric(12, 9))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(glyph).size(18.0).color(if selected {
-                    theme::ACCENT
-                } else {
-                    text_color
-                }));
-                ui.add_space(5.0);
-                ui.label(RichText::new(label).size(15.0).color(text_color));
-            });
-        })
-        .response
-        .interact(Sense::click());
-    if response.hovered() && !selected {
-        ui.painter().rect_filled(response.rect, 9.0, theme::SURFACE);
+    let text_color = if selected || hovered {
+        theme::TEXT
+    } else {
+        theme::TEXT_MUTED
+    };
+    let painter = ui.painter();
+    painter.rect_filled(rect, 9.0, fill);
+    painter.text(
+        pos2(rect.left() + 22.0, rect.center().y),
+        Align2::CENTER_CENTER,
+        glyph,
+        FontId::new(18.0, FontFamily::Proportional),
+        if selected { theme::ACCENT } else { text_color },
+    );
+    painter.text(
+        pos2(rect.left() + 44.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::new(15.0, FontFamily::Proportional),
+        text_color,
+    );
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     if response.clicked() {
         *current = section;
     }
     ui.add_space(4.0);
+}
+
+fn primary_action_button(ui: &mut egui::Ui, label: &str, glyph: &str) -> egui::Response {
+    ui.add(
+        egui::Button::new(
+            RichText::new(format!("{glyph}  {label}"))
+                .size(14.5)
+                .strong()
+                .color(Color32::WHITE),
+        )
+        .fill(theme::ACCENT)
+        .stroke(Stroke::NONE)
+        .corner_radius(10)
+        .min_size(Vec2::new(142.0, 40.0)),
+    )
+}
+
+fn secondary_action_button(ui: &mut egui::Ui, label: &str, glyph: &str) -> egui::Response {
+    ui.add(
+        egui::Button::new(
+            RichText::new(format!("{glyph}  {label}"))
+                .size(14.5)
+                .color(theme::TEXT),
+        )
+        .fill(theme::SURFACE_HOVER)
+        .stroke(Stroke::new(1.0, Color32::from_rgb(58, 68, 88)))
+        .corner_radius(10)
+        .min_size(Vec2::new(150.0, 40.0)),
+    )
 }
 
 fn accent_button(ui: &mut egui::Ui, label: &str, glyph: &str) -> egui::Response {
@@ -1342,7 +2465,22 @@ fn surface_button(ui: &mut egui::Ui, label: &str, glyph: &str) -> egui::Response
         .fill(theme::SURFACE)
         .stroke(Stroke::new(1.0, theme::BORDER))
         .corner_radius(9)
-        .min_size(Vec2::new(0.0, 32.0)),
+        .min_size(Vec2::new(0.0, 34.0)),
+    )
+}
+
+fn danger_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    ui.add(
+        egui::Button::new(
+            RichText::new(label)
+                .size(13.0)
+                .strong()
+                .color(Color32::WHITE),
+        )
+        .fill(Color32::from_rgb(196, 62, 70))
+        .stroke(Stroke::NONE)
+        .corner_radius(9)
+        .min_size(Vec2::new(0.0, 34.0)),
     )
 }
 
@@ -1406,55 +2544,478 @@ fn primary_button(ui: &mut egui::Ui, glyph: &str, size: f32, tooltip: &str) -> b
     clicked
 }
 
-fn feature_card(ui: &mut egui::Ui, glyph: &str, title: &str, body: &str) {
+/// Paints a single-line, ellipsis-truncated piece of text with its top-left at `pos`.
+fn paint_truncated(
+    painter: &egui::Painter,
+    pos: Pos2,
+    max_width: f32,
+    text: &str,
+    font: FontId,
+    color: Color32,
+) {
+    let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, color);
+    job.wrap.max_width = max_width.max(1.0);
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    job.wrap.overflow_character = Some('…');
+    let galley = painter.layout_job(job);
+    painter.galley(pos, galley, color);
+}
+
+fn continue_card(ui: &mut egui::Ui, item: &ContinueItem) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(286.0, 118.0), Sense::click());
+    let hovered = response.hovered();
+    let painter = ui.painter().clone();
+
+    let background = if hovered {
+        theme::SURFACE_HOVER
+    } else {
+        theme::SURFACE
+    };
+    let border = if hovered {
+        theme::ACCENT
+    } else {
+        theme::BORDER
+    };
+    painter.rect_filled(rect, 14.0, background);
+    painter.rect_stroke(
+        rect,
+        14.0,
+        Stroke::new(1.0, border),
+        egui::StrokeKind::Inside,
+    );
+
+    let badge = Rect::from_min_size(rect.left_top() + vec2(14.0, 14.0), Vec2::splat(30.0));
+    painter.circle_filled(badge.center(), 15.0, theme::ACCENT_SOFT);
+    painter.text(
+        badge.center(),
+        Align2::CENTER_CENTER,
+        icon::PLAY,
+        FontId::new(13.0, FontFamily::Proportional),
+        Color32::WHITE,
+    );
+
+    let text_left = rect.left() + 54.0;
+    let text_width = rect.width() - 54.0 - 14.0;
+    paint_truncated(
+        &painter,
+        pos2(text_left, rect.top() + 13.0),
+        text_width,
+        &item.title,
+        FontId::new(14.5, FontFamily::Proportional),
+        theme::TEXT,
+    );
+    let subtitle = if item.collection.is_empty() {
+        format!("{} left", format_time(item.remaining()))
+    } else {
+        format!(
+            "{}  ·  {} left",
+            item.collection,
+            format_time(item.remaining())
+        )
+    };
+    paint_truncated(
+        &painter,
+        pos2(text_left, rect.top() + 36.0),
+        text_width,
+        &subtitle,
+        FontId::new(11.5, FontFamily::Proportional),
+        theme::TEXT_MUTED,
+    );
+    let detail = format!(
+        "Resume at {}  ·  {:.0}% watched",
+        format_time(item.position),
+        item.progress() * 100.0
+    );
+    paint_truncated(
+        &painter,
+        pos2(rect.left() + 16.0, rect.top() + 66.0),
+        rect.width() - 32.0,
+        &detail,
+        FontId::new(11.0, FontFamily::Proportional),
+        theme::TEXT_FAINT,
+    );
+
+    let bar = Rect::from_min_size(
+        pos2(rect.left() + 16.0, rect.bottom() - 20.0),
+        vec2(rect.width() - 32.0, 4.0),
+    );
+    painter.rect_filled(bar, 2.0, theme::SURFACE_ACTIVE);
+    let fill_width = bar.width() * item.progress().clamp(0.0, 1.0) as f32;
+    if fill_width > 0.5 {
+        painter.rect_filled(
+            Rect::from_min_size(bar.min, vec2(fill_width, bar.height())),
+            2.0,
+            theme::ACCENT,
+        );
+    }
+    let handle = pos2(bar.left() + fill_width, bar.center().y);
+    painter.circle_filled(handle, 5.0, theme::ACCENT);
+    painter.circle_filled(handle, 2.0, Color32::WHITE);
+
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    response
+}
+
+fn folder_card(
+    ui: &mut egui::Ui,
+    playlist: &PlaylistSummary,
+    confirming: bool,
+    actions: &mut Vec<Action>,
+) {
     egui::Frame::new()
-        .fill(theme::PANEL)
+        .fill(theme::SURFACE)
         .stroke(Stroke::new(1.0, theme::BORDER))
-        .corner_radius(13)
+        .corner_radius(14)
+        .inner_margin(egui::Margin::symmetric(18, 16))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(46.0), Sense::hover());
+                ui.painter()
+                    .rect_filled(icon_rect, 12.0, theme::ACCENT_SOFT);
+                ui.painter().text(
+                    icon_rect.center(),
+                    Align2::CENTER_CENTER,
+                    icon::FOLDER_OPEN,
+                    FontId::new(21.0, FontFamily::Proportional),
+                    theme::ACCENT,
+                );
+
+                let reserve = if confirming { 345.0 } else { 215.0 };
+                let text_width = (ui.available_width() - reserve).max(140.0);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(text_width, 54.0),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        let name_response = ui.add(
+                            egui::Label::new(
+                                RichText::new(&playlist.name)
+                                    .size(17.0)
+                                    .strong()
+                                    .color(theme::TEXT),
+                            )
+                            .sense(Sense::click())
+                            .truncate(),
+                        );
+                        if name_response.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if name_response.clicked() {
+                            actions.push(Action::OpenPlaylist(playlist.id));
+                        }
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(playlist.path.display().to_string())
+                                    .size(11.5)
+                                    .color(theme::TEXT_FAINT),
+                            )
+                            .truncate(),
+                        );
+                        let meta = format!(
+                            "{} {}  ·  {} watched",
+                            playlist.item_count,
+                            if playlist.item_count == 1 {
+                                "item"
+                            } else {
+                                "items"
+                            },
+                            playlist.watched_count
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(meta).size(12.0).color(theme::TEXT_MUTED),
+                            )
+                            .truncate(),
+                        );
+                    },
+                );
+
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if confirming {
+                        if danger_button(ui, "Remove").clicked() {
+                            actions.push(Action::RemovePlaylist(playlist.id));
+                        }
+                        if surface_button(ui, "Keep", icon::X).clicked() {
+                            actions.push(Action::CancelRemovePlaylist);
+                        }
+                        ui.label(
+                            RichText::new("Remove from ELY?")
+                                .size(12.0)
+                                .color(theme::TEXT_MUTED),
+                        );
+                    } else {
+                        if icon_button(ui, icon::TRASH, 34.0, "Remove playlist", true, None) {
+                            actions.push(Action::AskRemovePlaylist(playlist.id));
+                        }
+                        if icon_button(ui, icon::ARROW_CLOCKWISE, 34.0, "Rescan folder", true, None)
+                        {
+                            actions.push(Action::RescanPlaylist(playlist.id));
+                        }
+                        if surface_button(ui, "Open", icon::CARET_RIGHT).clicked() {
+                            actions.push(Action::OpenPlaylist(playlist.id));
+                        }
+                    }
+                });
+            });
+        });
+    ui.add_space(10.0);
+}
+
+fn playlist_row(
+    ui: &mut egui::Ui,
+    index: usize,
+    item: &MediaItem,
+    playlist_id: i64,
+    is_current: bool,
+    actions: &mut Vec<Action>,
+) {
+    let width = ui.available_width();
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 56.0), Sense::click());
+    let hovered = response.hovered();
+    let painter = ui.painter().clone();
+
+    if is_current {
+        painter.rect_filled(rect, 9.0, Color32::from_rgb(30, 30, 62));
+    } else if hovered {
+        painter.rect_filled(rect, 9.0, theme::SURFACE_HOVER);
+    }
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+
+    let center_y = rect.center().y;
+    painter.text(
+        pos2(rect.left() + 24.0, center_y),
+        Align2::RIGHT_CENTER,
+        format!("{}", index + 1),
+        FontId::new(11.5, FontFamily::Monospace),
+        theme::TEXT_FAINT,
+    );
+
+    let audio = is_audio_path(&item.path);
+    let (glyph, mut glyph_color) = if audio {
+        (icon::MUSIC_NOTES, theme::CYAN)
+    } else {
+        (icon::FILM_STRIP, theme::TEXT_MUTED)
+    };
+    if is_current {
+        glyph_color = theme::ACCENT;
+    }
+    painter.text(
+        pos2(rect.left() + 52.0, center_y),
+        Align2::CENTER_CENTER,
+        glyph,
+        FontId::new(17.0, FontFamily::Proportional),
+        glyph_color,
+    );
+
+    let text_left = rect.left() + 74.0;
+    let text_width = (rect.width() - 74.0 - 86.0).max(60.0);
+    let title_color = if is_current {
+        theme::ACCENT_HOVER
+    } else {
+        theme::TEXT
+    };
+    paint_truncated(
+        &painter,
+        pos2(text_left, center_y - 19.0),
+        text_width,
+        &item.title,
+        FontId::new(14.5, FontFamily::Proportional),
+        title_color,
+    );
+
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(ext) = item.path.extension().and_then(|ext| ext.to_str()) {
+        parts.push(ext.to_uppercase());
+    }
+    if let Some(duration) = item.duration.filter(|duration| *duration > 0.0) {
+        parts.push(format_time(duration));
+    }
+    if item.watched {
+        parts.push("Watched".to_owned());
+    } else if item.position >= 1.0 {
+        parts.push(format!("Resume at {}", format_time(item.position)));
+    }
+    let meta = parts.join("  ·  ");
+    paint_truncated(
+        &painter,
+        pos2(text_left, center_y + 1.0),
+        text_width,
+        &meta,
+        FontId::new(11.5, FontFamily::Proportional),
+        theme::TEXT_MUTED,
+    );
+
+    let progress = if item.watched { 1.0 } else { item.progress() };
+    if progress > 0.005 {
+        let track_width = text_width.min(260.0);
+        let bar = Rect::from_min_size(
+            pos2(text_left, rect.bottom() - 10.0),
+            vec2(track_width, 3.0),
+        );
+        painter.rect_filled(bar, 1.5, theme::SURFACE_ACTIVE);
+        let fill = Rect::from_min_size(bar.min, vec2(bar.width() * progress as f32, bar.height()));
+        painter.rect_filled(
+            fill,
+            1.5,
+            if item.watched {
+                theme::SUCCESS
+            } else {
+                theme::ACCENT
+            },
+        );
+    }
+
+    let button_y = center_y - 15.0;
+    let restart_rect = Rect::from_min_size(pos2(rect.right() - 72.0, button_y), Vec2::splat(30.0));
+    let watched_rect = Rect::from_min_size(pos2(rect.right() - 38.0, button_y), Vec2::splat(30.0));
+
+    let restart = ui
+        .put(
+            restart_rect,
+            egui::Button::new(
+                RichText::new(icon::ARROW_CLOCKWISE)
+                    .size(15.0)
+                    .color(theme::TEXT_MUTED),
+            )
+            .frame(false)
+            .min_size(Vec2::splat(30.0)),
+        )
+        .on_hover_text("Play from start");
+    if restart.clicked() {
+        actions.push(Action::PlayItem {
+            playlist_id,
+            media_id: item.id,
+            from_start: true,
+        });
+    }
+
+    let (watch_glyph, watch_color, watch_tip, target) = if item.watched {
+        (
+            icon::CHECK_CIRCLE,
+            theme::SUCCESS,
+            "Mark as unwatched",
+            false,
+        )
+    } else {
+        (icon::CIRCLE, theme::TEXT_FAINT, "Mark as watched", true)
+    };
+    let watch = ui
+        .put(
+            watched_rect,
+            egui::Button::new(RichText::new(watch_glyph).size(18.0).color(watch_color))
+                .frame(false)
+                .min_size(Vec2::splat(30.0)),
+        )
+        .on_hover_text(watch_tip);
+    if watch.clicked() {
+        actions.push(Action::ToggleWatched {
+            media_id: item.id,
+            watched: target,
+        });
+    }
+
+    if response.clicked() && !restart.clicked() && !watch.clicked() {
+        actions.push(Action::PlayItem {
+            playlist_id,
+            media_id: item.id,
+            from_start: false,
+        });
+    }
+}
+
+fn progress_bar_ui(ui: &mut egui::Ui, width: f32, fraction: f32, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 8.0), Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, 4.0, theme::SURFACE_ACTIVE);
+    let fill_width = rect.width() * fraction.clamp(0.0, 1.0);
+    if fill_width > 1.0 {
+        painter.rect_filled(
+            Rect::from_min_size(rect.min, Vec2::new(fill_width, rect.height())),
+            4.0,
+            color,
+        );
+    }
+}
+
+fn library_error_card(ui: &mut egui::Ui, error: &str, actions: &mut Vec<Action>) {
+    egui::Frame::new()
+        .fill(theme::SURFACE)
+        .stroke(Stroke::new(1.0, Color32::from_rgb(94, 48, 57)))
+        .corner_radius(14)
         .inner_margin(egui::Margin::same(18))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.set_min_height(104.0);
-            ui.label(RichText::new(glyph).size(22.0).color(theme::ACCENT));
-            ui.add_space(5.0);
-            ui.label(RichText::new(title).size(14.5).strong());
-            ui.add_space(3.0);
-            ui.label(RichText::new(body).size(12.0).color(theme::TEXT_MUTED));
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(icon::WARNING_CIRCLE)
+                        .size(26.0)
+                        .color(theme::DANGER),
+                );
+                let text_width = (ui.available_width() - 140.0).max(140.0);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(text_width, 44.0),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.label(RichText::new("Library unavailable").size(15.0).strong());
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(error).size(12.0).color(theme::TEXT_MUTED),
+                            )
+                            .truncate(),
+                        );
+                    },
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if surface_button(ui, "Retry", icon::ARROW_CLOCKWISE).clicked() {
+                        actions.push(Action::RetryLibrary);
+                    }
+                });
+            });
         });
 }
 
 fn status_pill(ui: &egui::Ui, stage: Rect, text: &str, color: Color32) {
     let painter = ui.painter();
-    let pos = stage.left_top() + egui::vec2(14.0, 14.0);
+    let pos = stage.left_top() + vec2(14.0, 14.0);
     let galley = painter.layout_no_wrap(
         text.to_owned(),
         FontId::new(10.5, FontFamily::Proportional),
         color,
     );
-    let rect = Rect::from_min_size(
-        pos,
-        egui::vec2(galley.size().x + 18.0, galley.size().y + 10.0),
-    );
+    let rect = Rect::from_min_size(pos, vec2(galley.size().x + 18.0, galley.size().y + 10.0));
     painter.rect_filled(rect, 7.0, Color32::from_rgba_unmultiplied(7, 9, 12, 210));
     painter.galley(rect.center() - galley.size() * 0.5, galley, color);
 }
 
 fn loading_overlay(ui: &mut egui::Ui, stage: Rect, title: &str) {
-    let card = Rect::from_center_size(stage.center(), egui::vec2(360.0, 108.0));
+    let card = Rect::from_center_size(stage.center(), vec2(380.0, 108.0));
     ui.painter()
         .rect_filled(card, 14.0, Color32::from_rgba_unmultiplied(14, 17, 23, 245));
     let mut child = ui.new_child(
         egui::UiBuilder::new()
-            .max_rect(card)
+            .max_rect(Rect::from_center_size(
+                card.center(),
+                vec2(card.width() - 32.0, card.height()),
+            ))
             .layout(Layout::top_down(Align::Center)),
     );
     child.add_space(18.0);
     child.add(egui::Spinner::new().size(28.0).color(theme::ACCENT));
     child.add_space(8.0);
-    child.label(
-        RichText::new(format!("Opening {title}…"))
-            .size(12.5)
-            .color(theme::TEXT_MUTED),
+    child.add(
+        egui::Label::new(
+            RichText::new(format!("Opening {title}…"))
+                .size(12.5)
+                .color(theme::TEXT_MUTED),
+        )
+        .truncate(),
     );
     ui.ctx().request_repaint_after(Duration::from_millis(60));
 }
@@ -1463,9 +3024,17 @@ fn ended_overlay(
     ui: &mut egui::Ui,
     stage: Rect,
     snapshot: &PlayerSnapshot,
-    actions: &mut Vec<PlayerAction>,
+    next_title: Option<&str>,
+    next_index: Option<usize>,
+    actions: &mut Vec<Action>,
 ) {
-    let card = Rect::from_center_size(stage.center(), egui::vec2(380.0, 172.0));
+    let has_next = next_title.is_some() && next_index.is_some();
+    let card_size = if has_next {
+        vec2(420.0, 200.0)
+    } else {
+        vec2(380.0, 172.0)
+    };
+    let card = Rect::from_center_size(stage.center(), card_size);
     ui.painter()
         .rect_filled(card, 16.0, Color32::from_rgba_unmultiplied(14, 17, 23, 246));
     ui.painter().rect_stroke(
@@ -1474,32 +3043,59 @@ fn ended_overlay(
         Stroke::new(1.0, theme::BORDER),
         egui::StrokeKind::Inside,
     );
+    let inner_width = card.width() - 40.0;
     let mut child = ui.new_child(
         egui::UiBuilder::new()
-            .max_rect(card)
+            .max_rect(Rect::from_center_size(
+                card.center(),
+                vec2(inner_width, card.height()),
+            ))
             .layout(Layout::top_down(Align::Center)),
     );
-    child.add_space(22.0);
+    child.add_space(20.0);
     child.label(
         RichText::new(icon::CHECK_CIRCLE)
             .size(28.0)
             .color(theme::SUCCESS),
     );
-    child.add_space(4.0);
+    child.add_space(2.0);
     child.label(RichText::new("Playback finished").size(18.0).strong());
-    child.add_space(4.0);
-    child.label(
-        RichText::new(if snapshot.has_video() {
-            "Watch it again from the beginning?"
-        } else {
-            "Listen again from the beginning?"
-        })
-        .size(12.0)
-        .color(theme::TEXT_MUTED),
-    );
-    child.add_space(10.0);
-    if accent_button(&mut child, "Replay", icon::PLAY).clicked() {
-        actions.push(PlayerAction::Replay);
+    child.add_space(2.0);
+
+    if let (Some(title), Some(index)) = (next_title, next_index) {
+        child.add(
+            egui::Label::new(
+                RichText::new(format!("Up next: {title}"))
+                    .size(12.5)
+                    .color(theme::TEXT_MUTED),
+            )
+            .truncate(),
+        );
+        child.add_space(10.0);
+        child.horizontal(|ui| {
+            let buttons_width = 236.0;
+            ui.add_space(((inner_width - buttons_width) * 0.5).max(0.0));
+            if accent_button(ui, "Play now", icon::PLAY).clicked() {
+                actions.push(Action::PlayQueueIndex(index));
+            }
+            if surface_button(ui, "Replay", icon::ARROW_CLOCKWISE).clicked() {
+                actions.push(Action::Replay { from_start: true });
+            }
+        });
+    } else {
+        child.label(
+            RichText::new(if snapshot.has_video() {
+                "Watch it again from the beginning?"
+            } else {
+                "Listen again from the beginning?"
+            })
+            .size(12.0)
+            .color(theme::TEXT_MUTED),
+        );
+        child.add_space(10.0);
+        if accent_button(&mut child, "Replay", icon::PLAY).clicked() {
+            actions.push(Action::Replay { from_start: true });
+        }
     }
 }
 
@@ -1507,9 +3103,9 @@ fn error_overlay(
     ui: &mut egui::Ui,
     stage: Rect,
     snapshot: &PlayerSnapshot,
-    actions: &mut Vec<PlayerAction>,
+    actions: &mut Vec<Action>,
 ) {
-    let card = Rect::from_center_size(stage.center(), egui::vec2(520.0, 210.0));
+    let card = Rect::from_center_size(stage.center(), vec2(520.0, 218.0));
     ui.painter()
         .rect_filled(card, 16.0, Color32::from_rgba_unmultiplied(23, 14, 17, 246));
     ui.painter().rect_stroke(
@@ -1518,22 +3114,26 @@ fn error_overlay(
         Stroke::new(1.0, Color32::from_rgb(94, 48, 57)),
         egui::StrokeKind::Inside,
     );
+    let inner_width = card.width() - 56.0;
     let mut child = ui.new_child(
         egui::UiBuilder::new()
-            .max_rect(card)
+            .max_rect(Rect::from_center_size(
+                card.center(),
+                vec2(inner_width, card.height()),
+            ))
             .layout(Layout::top_down(Align::Center)),
     );
-    child.add_space(22.0);
+    child.add_space(20.0);
     child.label(
         RichText::new(icon::WARNING_CIRCLE)
             .size(28.0)
             .color(theme::DANGER),
     );
-    child.add_space(4.0);
+    child.add_space(2.0);
     child.label(RichText::new("Couldn't play this file").size(18.0).strong());
-    child.add_space(5.0);
+    child.add_space(4.0);
     child.add_sized(
-        [460.0, 40.0],
+        [inner_width - 24.0, 40.0],
         egui::Label::new(
             RichText::new(
                 snapshot
@@ -1546,13 +3146,18 @@ fn error_overlay(
         )
         .wrap(),
     );
-    child.add_space(12.0);
+    child.add_space(10.0);
     child.horizontal(|ui| {
+        let gap = ((inner_width - (ui.spacing().item_spacing.x + 140.0 + 180.0).max(0.0) - 320.0)
+            * 0.5)
+            .max(0.0);
+        let _ = gap;
+        ui.add_space(0.0);
         if accent_button(ui, "Try again", icon::ARROW_CLOCKWISE).clicked() {
-            actions.push(PlayerAction::Replay);
+            actions.push(Action::Replay { from_start: false });
         }
         if surface_button(ui, "Open another file", icon::FOLDER_OPEN).clicked() {
-            actions.push(PlayerAction::OpenDialog);
+            actions.push(Action::OpenFileDialog);
         }
     });
 }
@@ -1715,5 +3320,11 @@ mod tests {
         assert_eq!(format_speed(1.0), "1");
         assert_eq!(format_speed(0.25), "0.25");
         assert_eq!(format_speed(1.5), "1.5");
+    }
+
+    #[test]
+    fn truncates_long_names() {
+        assert_eq!(truncate_chars("short", 10), "short");
+        assert_eq!(truncate_chars("abcdef", 4), "abc…");
     }
 }
