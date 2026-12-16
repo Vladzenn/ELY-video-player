@@ -45,12 +45,20 @@ cargo test --all-targets
 
 `vendor/` is intentionally not committed. The fetch script verifies the pinned archive's SHA-256 before extracting `libmpv-2.dll` and the mpv headers.
 
+## Interface
+
+The window is the video. Opening a file collapses the sidebar and hands the whole window to the stage, with mpv-style floating controls over the picture.
+
+- Move the pointer to bring back the rail handle, title bar and transport; they fade out again after a couple of seconds of inactivity (they stay put while paused, buffering, or while a panel is open).
+- `Tab` toggles the sidebar/rail, `S` toggles the right-hand settings panel, `A` opens the audio mixer. With a panel open the transport narrows so nothing overlaps.
+- `F`/`F11` goes fullscreen, `Esc` comes back. Library screens (Home, Playlists, Settings) are one click away in the rail and behave like ordinary windows.
+
 ## Playback
 
 - Open a file from the button, drag and drop it onto the window, or pass its path on the command line: `cargo run -- "D:\videos\clip.mp4"`. Drop or pass a folder to add it as a playlist.
 - Video is rendered by mpv's OpenGL renderer directly into the app window; audio files get a dedicated audio stage and metadata.
 - Transport controls: play/pause, replay, stop, previous/next in the queue, seek bar with drag preview, ±5 s skip, volume (up to 130%), mute and playback speed.
-- Keyboard: `Space`/`K` play or pause, `←`/`→` seek 5 s (`Shift` for 1 s), `↑`/`↓` volume, `M` mute, `P`/`N` previous/next, `F`/`F11` fullscreen, `Esc` leave fullscreen, `[`/`]` speed, `Home`/`End`, `Ctrl+O` open.
+- Keyboard: `Space`/`K` play or pause, `←`/`→` seek 5 s (`Shift` for 1 s), `↑`/`↓` volume, `M` mute, `P`/`N` previous/next, `F`/`F11` fullscreen, `Esc` leave fullscreen, `[`/`]` speed, `Home`/`End`, `Tab` sidebar, `S` settings, `A` mixer, `Ctrl+O` open.
 
 ## Library
 

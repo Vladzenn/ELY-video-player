@@ -24,6 +24,8 @@ const AUTO_ADVANCE_DELAY: Duration = Duration::from_millis(1600);
 const PROGRESS_SAVE_INTERVAL: Duration = Duration::from_millis(2000);
 const SETTINGS_SAVE_INTERVAL: Duration = Duration::from_millis(800);
 const MAX_CONTINUE_ITEMS: u32 = 12;
+/// How long the on-screen controls stay up after the last pointer movement.
+const CONTROLS_IDLE: Duration = Duration::from_millis(2400);
 
 const MEDIA_EXTENSIONS: &[&str] = &[
     "mp4", "mkv", "webm", "mov", "avi", "m4v", "wmv", "flv", "mpg", "mpeg", "ts", "m2ts", "mts",
@@ -78,6 +80,19 @@ pub struct ElyApp {
     mixer_open: bool,
     /// File whose saved/default mix was last applied to the engine.
     mix_seeded_for: Option<PathBuf>,
+
+    /// Left rail visibility. Collapses automatically while a video plays.
+    sidebar_open: bool,
+    /// Right panel showing engine info and shortcuts over the video.
+    settings_open: bool,
+    /// Last instant the pointer moved; drives the auto-hiding control bar.
+    controls_touched_at: Instant,
+    /// Bottom bar rect from the previous frame, so hovering it keeps it visible.
+    controls_rect: Option<Rect>,
+    /// Video stage rect from the last frame; overlays are anchored to it.
+    stage_rect: Option<Rect>,
+    /// File whose rail we already auto-collapsed once.
+    rail_closed_for: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,6 +148,8 @@ enum Action {
     },
     MuteAllMixTracks(bool),
     ResetMixTracks,
+    ToggleSidebar,
+    ToggleSettings,
 }
 
 impl ElyApp {
@@ -176,6 +193,12 @@ impl ElyApp {
             last_settings_save: now,
             mixer_open: false,
             mix_seeded_for: None,
+            sidebar_open: true,
+            settings_open: false,
+            controls_touched_at: now,
+            controls_rect: None,
+            stage_rect: None,
+            rail_closed_for: None,
         };
         // The library is opened first so persisted volume/speed can be applied to mpv.
         app.initialize_library();
@@ -813,6 +836,47 @@ impl ElyApp {
         }
     }
 
+    /// Records pointer movement so the control bar stays up for a moment.
+    fn track_controls_visibility(&mut self, ctx: &egui::Context) {
+        let pointer_moved = ctx.input(|input| input.pointer.is_moving());
+        if pointer_moved || ctx.input(|input| input.pointer.any_pressed()) {
+            self.controls_touched_at = Instant::now();
+        }
+        if self.controls_touched_at.elapsed() < CONTROLS_IDLE + Duration::from_millis(250)
+            && self
+                .player
+                .as_ref()
+                .is_some_and(|player| player.snapshot().current_file.is_some())
+        {
+            ctx.request_repaint_after(Duration::from_millis(120));
+        }
+    }
+
+    /// Collapses the navigation rail the first time a file loads, so opening a
+    /// video from the shell lands directly on the picture.
+    fn auto_collapse_rail(&mut self, snapshot: &PlayerSnapshot) {
+        let Some(path) = snapshot.current_file.clone() else {
+            return;
+        };
+        if self.rail_closed_for.as_ref() == Some(&path) {
+            return;
+        }
+        self.rail_closed_for = Some(path);
+        if !self.fullscreen {
+            self.sidebar_open = false;
+        }
+        self.section = Section::Home;
+    }
+
+    /// Keeps the floating panels honest: the mixer needs audio tracks, and the
+    /// settings panel closes itself in fullscreen.
+    fn sync_panels(&mut self, ctx: &egui::Context) {
+        let _ = ctx;
+        if self.fullscreen {
+            self.settings_open = false;
+        }
+    }
+
     fn track_playback(&mut self, ctx: &egui::Context) {
         let Some(snapshot) = self.player.as_ref().map(|player| player.snapshot().clone()) else {
             return;
@@ -954,6 +1018,8 @@ impl ElyApp {
                 self.mix_seeded_for = None;
                 self.seed_audio_mix(true);
             }
+            Action::ToggleSidebar => self.sidebar_open = !self.sidebar_open,
+            Action::ToggleSettings => self.settings_open = !self.settings_open,
         }
     }
 
@@ -969,13 +1035,15 @@ impl ElyApp {
     }
 
     fn toggle_fullscreen(&mut self, ctx: &egui::Context) {
-        self.fullscreen = !self.fullscreen;
-        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
+        self.set_fullscreen(ctx, !self.fullscreen);
     }
 
     fn set_fullscreen(&mut self, ctx: &egui::Context, fullscreen: bool) {
         if self.fullscreen != fullscreen {
             self.fullscreen = fullscreen;
+            if fullscreen {
+                self.section = Section::Home;
+            }
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(fullscreen));
         }
     }
@@ -1131,6 +1199,16 @@ impl ElyApp {
                         }
                     }
                 }
+                egui::Key::S => {
+                    if !repeat && !self.fullscreen {
+                        self.settings_open = !self.settings_open;
+                    }
+                }
+                egui::Key::Tab => {
+                    if !repeat && !self.fullscreen {
+                        self.sidebar_open = !self.sidebar_open;
+                    }
+                }
                 egui::Key::Home => {
                     if let Some(player) = self.player.as_mut() {
                         player.seek_absolute(0.0);
@@ -1263,13 +1341,43 @@ impl eframe::App for ElyApp {
         self.handle_input(&ctx);
         self.sync_window_title(&ctx);
         self.sync_library();
+        self.track_controls_visibility(&ctx);
 
-        let active = self
+        let snapshot = self
             .player
             .as_ref()
-            .is_some_and(|player| player.snapshot().current_file.is_some());
+            .map(|player| player.snapshot().clone())
+            .unwrap_or_default();
+        // Home is the video stage while a file is loaded; Playlists and
+        // Settings are library screens, reachable from the rail.
+        let playing = snapshot.current_file.is_some() && self.section == Section::Home;
 
-        if !self.fullscreen {
+        self.auto_collapse_rail(&snapshot);
+        self.sync_panels(&ctx);
+
+        if self.player.is_none() && self.section == Section::Home {
+            let error = self
+                .engine_error
+                .clone()
+                .unwrap_or_else(|| "The playback engine could not be started.".to_owned());
+            egui::CentralPanel::default()
+                .frame(
+                    egui::Frame::new()
+                        .fill(theme::BG)
+                        .inner_margin(egui::Margin::same(36)),
+                )
+                .show(ui, |ui| self.engine_error_view(ui, &error, gl.as_deref()));
+            self.show_drop_overlay(&ctx);
+            return;
+        }
+
+        // With a file loaded and the rail hidden, the video owns the whole
+        // window: no margins, controls float over the picture.
+        let theatre = playing && !self.sidebar_open && !self.fullscreen;
+        let stage = playing && (theatre || self.fullscreen);
+        let rail_visible = !self.fullscreen && !stage && self.sidebar_open;
+
+        if rail_visible {
             egui::Panel::left("sidebar")
                 .exact_size(218.0)
                 .frame(
@@ -1281,23 +1389,40 @@ impl eframe::App for ElyApp {
         }
 
         let margin = if self.fullscreen {
+            0
+        } else if stage {
             10
-        } else if active {
-            26
+        } else if playing {
+            // Inset the player when the rail or the library screens are visible.
+            22
         } else {
             36
         };
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
-                    .fill(theme::BG)
+                    .fill(if self.fullscreen {
+                        Color32::from_rgb(3, 4, 7)
+                    } else {
+                        theme::BG
+                    })
                     .inner_margin(egui::Margin::same(margin)),
             )
-            .show(ui, |ui| match self.section {
-                Section::Home => self.home(ui, gl.as_deref()),
-                Section::Playlists => self.playlists(ui),
-                Section::Settings => self.settings(ui, gl.as_deref()),
+            .show(ui, |ui| {
+                if playing {
+                    self.player_view(ui, &snapshot);
+                } else {
+                    match self.section {
+                        Section::Home => self.idle_home(ui),
+                        Section::Playlists => self.playlists(ui),
+                        Section::Settings => self.settings(ui, gl.as_deref()),
+                    }
+                }
             });
+
+        if playing {
+            self.paint_player_overlays(&ctx, &snapshot);
+        }
 
         self.show_drop_overlay(&ctx);
     }
@@ -1410,28 +1535,6 @@ impl ElyApp {
             ui.add_space(4.0);
             ui.label(RichText::new("v0.1.0").size(11.5).color(theme::TEXT_FAINT));
         });
-    }
-
-    fn home(&mut self, ui: &mut egui::Ui, gl: Option<&glow::Context>) {
-        if self.player.is_none() {
-            let error = self
-                .engine_error
-                .clone()
-                .unwrap_or_else(|| "The playback engine could not be started.".to_owned());
-            self.engine_error_view(ui, &error, gl);
-            return;
-        }
-
-        let snapshot = self
-            .player
-            .as_ref()
-            .map(|player| player.snapshot().clone())
-            .unwrap_or_default();
-        if snapshot.phase() == PlaybackPhase::Idle {
-            self.idle_home(ui);
-        } else {
-            self.player_view(ui, &snapshot);
-        }
     }
 
     fn idle_home(&mut self, ui: &mut egui::Ui) {
@@ -1564,80 +1667,16 @@ impl ElyApp {
         self.run_actions(actions, ui.ctx());
     }
 
+    /// The video stage. It fills the window; title bar, controls, mixer and
+    /// settings are drawn on top by `paint_player_overlays`, mpv style.
     fn player_view(&mut self, ui: &mut egui::Ui, snapshot: &PlayerSnapshot) {
         let mut actions: Vec<Action> = Vec::new();
-        let title = snapshot
-            .media_title
-            .clone()
-            .or_else(|| {
-                snapshot
-                    .current_file
-                    .as_ref()
-                    .and_then(|path| path.file_name())
-                    .map(|name| name.to_string_lossy().into_owned())
-            })
-            .unwrap_or_else(|| "Now playing".to_owned());
-        let type_icon = if snapshot.has_video() {
-            icon::FILM_STRIP
-        } else {
-            icon::MUSIC_NOTES
-        };
-        let prev_index = self.previous_queue_index();
+        let title = self.media_title(snapshot);
         let next_index = self.next_queue_index();
-        let queue_info = match (&self.queue_source, self.queue_index) {
-            (Some((_, name)), Some(index)) if !self.queue.is_empty() => {
-                format!("{name}  ·  {} of {}", index + 1, self.queue.len())
-            }
-            _ => "Single file".to_owned(),
-        };
 
-        let reserve = 214.0;
-        ui.horizontal(|ui| {
-            let title_width = (ui.available_width() - reserve).max(140.0);
-            ui.allocate_ui_with_layout(
-                Vec2::new(title_width, 46.0),
-                Layout::top_down(Align::Min),
-                |ui| {
-                    ui.spacing_mut().item_spacing.y = 2.0;
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(format!("{type_icon}  {title}"))
-                                .size(18.0)
-                                .strong(),
-                        )
-                        .truncate(),
-                    );
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(queue_info)
-                                .size(11.5)
-                                .color(theme::TEXT_FAINT),
-                        )
-                        .truncate(),
-                    );
-                },
-            );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if surface_button(ui, "Stop", icon::STOP).clicked() {
-                    actions.push(Action::Stop);
-                }
-                if surface_button(ui, "Open file", icon::FOLDER_OPEN).clicked() {
-                    actions.push(Action::OpenFileDialog);
-                }
-            });
-        });
-        ui.add_space(10.0);
-        self.notice_banner(ui);
-
-        let controls_reserve =
-            if self.mixer_open && snapshot.tracks.iter().any(|track| track.kind == "audio") {
-                128.0 + 232.0
-            } else {
-                128.0
-            };
-        let stage_height = (ui.available_height() - controls_reserve).max(150.0);
-        let stage_size = Vec2::new(ui.available_width(), stage_height);
-        let (stage_rect, stage_response) = ui.allocate_exact_size(stage_size, Sense::click());
+        let stage_rect = ui.max_rect();
+        self.stage_rect = Some(stage_rect);
+        let stage_response = ui.interact(stage_rect, ui.scope_id().with("stage"), Sense::click());
 
         if stage_response.double_clicked() {
             actions.push(Action::ToggleFullscreen);
@@ -1661,13 +1700,6 @@ impl ElyApp {
         } else {
             self.audio_stage(ui, stage_rect, snapshot);
         }
-
-        ui.painter().rect_stroke(
-            stage_rect,
-            0.0,
-            Stroke::new(1.0, theme::BORDER),
-            egui::StrokeKind::Inside,
-        );
 
         if snapshot.phase() == PlaybackPhase::Paused {
             status_pill(ui, stage_rect, "PAUSED", theme::TEXT_MUTED);
@@ -1693,38 +1725,413 @@ impl ElyApp {
             _ => {}
         }
 
-        ui.add_space(12.0);
-        let mut seek_preview = self.seek_preview;
-        egui::Frame::new()
-            .fill(theme::PANEL)
-            .stroke(Stroke::new(1.0, theme::BORDER))
-            .corner_radius(14)
-            .inner_margin(egui::Margin::symmetric(18, 14))
-            .show(ui, |ui| {
-                self.transport_controls(
-                    ui,
-                    snapshot,
-                    &mut seek_preview,
-                    prev_index,
-                    next_index,
-                    &mut actions,
-                );
-            });
-        self.seek_preview = seek_preview;
+        self.run_actions(actions, ui.ctx());
+    }
 
-        if self.mixer_open && snapshot.tracks.iter().any(|track| track.kind == "audio") {
-            ui.add_space(10.0);
-            egui::Frame::new()
-                .fill(theme::PANEL)
-                .stroke(Stroke::new(1.0, theme::BORDER))
-                .corner_radius(14)
-                .inner_margin(egui::Margin::symmetric(18, 14))
-                .show(ui, |ui| {
-                    self.mixer_panel(ui, snapshot, &mut actions);
-                });
+    /// Title and queue description for the current file.
+    fn media_title(&self, snapshot: &PlayerSnapshot) -> String {
+        snapshot
+            .media_title
+            .clone()
+            .or_else(|| {
+                snapshot
+                    .current_file
+                    .as_ref()
+                    .and_then(|path| path.file_name())
+                    .map(|name| name.to_string_lossy().into_owned())
+            })
+            .unwrap_or_else(|| "Now playing".to_owned())
+    }
+
+    fn queue_info(&self) -> String {
+        match (&self.queue_source, self.queue_index) {
+            (Some((_, name)), Some(index)) if !self.queue.is_empty() => {
+                format!("{name}  ·  {} of {}", index + 1, self.queue.len())
+            }
+            _ => "Single file".to_owned(),
+        }
+    }
+
+    /// True when the on-screen controls should be visible: always while paused,
+    /// buffering or finished, and for a few seconds after the pointer moves.
+    fn controls_visible(&self, snapshot: &PlayerSnapshot, ctx: &egui::Context) -> bool {
+        if ctx.egui_wants_pointer_input() && ctx.input(|i| i.pointer.is_moving()) {
+            return true;
+        }
+        if self.settings_open || snapshot.paused_for_cache {
+            return true;
+        }
+        if !matches!(
+            snapshot.phase(),
+            PlaybackPhase::Playing | PlaybackPhase::Loading
+        ) {
+            return true;
+        }
+        if let Some(rect) = self.controls_rect
+            && ctx
+                .input(|i| i.pointer.hover_pos())
+                .is_some_and(|pos| rect.contains(pos))
+        {
+            return true;
+        }
+        self.controls_touched_at.elapsed() < CONTROLS_IDLE
+    }
+
+    /// Draws everything that floats over the video: top bar, transport, mixer,
+    /// settings panel and the collapsed-rail toggle.
+    fn paint_player_overlays(&mut self, ctx: &egui::Context, snapshot: &PlayerSnapshot) {
+        let mut actions: Vec<Action> = Vec::new();
+        let visible = self.controls_visible(snapshot, ctx);
+        let bounds = self.stage_rect.unwrap_or_else(|| ctx.content_rect());
+        let pad = if self.fullscreen { 14.0 } else { 18.0 };
+
+        // A left-edge handle reopens the rail; otherwise nothing identifies the
+        // app while a video plays.
+        if !self.fullscreen && !self.sidebar_open && !visible {
+            let handle = Rect::from_min_size(bounds.left_top() + vec2(pad, pad), vec2(34.0, 34.0));
+            let response = egui::Area::new(egui::Id::unique("ely-rail-handle"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(handle.min)
+                .show(ctx, |ui| {
+                    ui.set_min_size(handle.size());
+                    let response = ui.allocate_rect(handle, Sense::click());
+                    let hovered = response.hovered();
+                    let fill = if hovered {
+                        theme::SURFACE_ACTIVE
+                    } else {
+                        Color32::from_rgba_unmultiplied(10, 12, 18, 200)
+                    };
+                    ui.painter().rect_filled(handle, 10.0, fill);
+                    ui.painter().text(
+                        handle.center(),
+                        Align2::CENTER_CENTER,
+                        icon::SIDEBAR_SIMPLE,
+                        FontId::new(17.0, FontFamily::Proportional),
+                        theme::TEXT_MUTED,
+                    );
+                    response
+                })
+                .inner;
+            if response.clicked() {
+                actions.push(Action::ToggleSidebar);
+            }
         }
 
-        self.run_actions(actions, ui.ctx());
+        let top_alpha = if visible { 255 } else { 0 };
+        let top_rect = Rect::from_min_size(bounds.min + vec2(0.0, 0.0), vec2(bounds.width(), 92.0));
+        if top_alpha > 0 || self.notice.is_some() {
+            ui_at(ctx, "player-top", top_rect, |ui| {
+                let painter = ui.painter();
+                let fade = Color32::from_rgba_unmultiplied(6, 7, 10, top_alpha);
+                painter.rect_filled(top_rect, 0.0, fade);
+                // Second, softer band so the title does not sit on a hard edge.
+                painter.rect_filled(
+                    Rect::from_min_size(
+                        top_rect.left_top() + vec2(0.0, 62.0),
+                        vec2(top_rect.width(), 30.0),
+                    ),
+                    0.0,
+                    Color32::from_rgba_unmultiplied(6, 7, 10, top_alpha / 3),
+                );
+            });
+            if visible {
+                let settings_room = if self.settings_open { 320.0 } else { 0.0 };
+                let content = Rect::from_min_size(
+                    top_rect.left_top() + vec2(pad, 0.0),
+                    vec2(
+                        (top_rect.width() - pad * 2.0 - settings_room).max(1.0),
+                        56.0,
+                    ),
+                );
+                let mut seek_preview = self.seek_preview;
+                ui_at(ctx, "player-top-controls", content, |ui| {
+                    ui.set_opacity(1.0);
+                    ui.horizontal(|ui| {
+                        if !self.fullscreen
+                            && icon_button(
+                                ui,
+                                icon::SIDEBAR_SIMPLE,
+                                30.0,
+                                "Panels (Tab)",
+                                true,
+                                None,
+                            )
+                        {
+                            actions.push(Action::ToggleSidebar);
+                        }
+                        let title = self.media_title(snapshot);
+                        let icon = if snapshot.has_video() {
+                            icon::FILM_STRIP
+                        } else {
+                            icon::MUSIC_NOTES
+                        };
+                        let width = (ui.available_width() - 190.0).max(120.0);
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(width, 40.0),
+                            Layout::top_down(Align::Min),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!("{icon}  {title}"))
+                                            .size(15.0)
+                                            .strong(),
+                                    )
+                                    .truncate(),
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(self.queue_info())
+                                            .size(11.0)
+                                            .color(theme::TEXT_FAINT),
+                                    )
+                                    .truncate(),
+                                );
+                            },
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if icon_button(
+                                ui,
+                                icon::GEAR_SIX,
+                                30.0,
+                                "Settings (S)",
+                                true,
+                                Some(if self.settings_open {
+                                    theme::ACCENT
+                                } else {
+                                    theme::TEXT_MUTED
+                                }),
+                            ) {
+                                actions.push(Action::ToggleSettings);
+                            }
+                            if icon_button(
+                                ui,
+                                if self.fullscreen {
+                                    icon::ARROWS_IN
+                                } else {
+                                    icon::ARROWS_OUT
+                                },
+                                30.0,
+                                "Fullscreen (F)",
+                                true,
+                                None,
+                            ) {
+                                actions.push(Action::ToggleFullscreen);
+                            }
+                            if icon_button(
+                                ui,
+                                icon::FOLDER_OPEN,
+                                30.0,
+                                "Open file (Ctrl+O)",
+                                true,
+                                None,
+                            ) {
+                                actions.push(Action::OpenFileDialog);
+                            }
+                        });
+                        let _ = &mut seek_preview;
+                    });
+                });
+            }
+        }
+
+        if self.notice.is_some() {
+            let notice_rect = Rect::from_min_size(
+                bounds.left_top() + vec2(pad, 66.0),
+                vec2(
+                    (bounds.width() - pad * 2.0 - if self.settings_open { 320.0 } else { 0.0 })
+                        .clamp(200.0, 720.0),
+                    44.0,
+                ),
+            );
+            ui_at(ctx, "player-notice", notice_rect, |ui| {
+                self.notice_banner(ui);
+            });
+        }
+
+        // Transport bar: bottom-centre card, always available while paused.
+        let mixer_shown =
+            self.mixer_open && snapshot.tracks.iter().any(|track| track.kind == "audio");
+        let settings_room = if self.settings_open { 340.0 } else { 0.0 };
+        let bar_width = (bounds.width() - settings_room - pad * 2.0).clamp(300.0, 1180.0);
+        let bar_height = 128.0;
+        let bar_rect = Rect::from_min_size(
+            pos2(bounds.left() + pad, bounds.bottom() - bar_height - pad),
+            vec2(bar_width, bar_height),
+        );
+        self.controls_rect = visible.then_some(bar_rect);
+        if visible {
+            let mut seek_preview = self.seek_preview;
+            ui_at(ctx, "player-transport", bar_rect, |ui| {
+                egui::Frame::new()
+                    .fill(Color32::from_rgba_unmultiplied(14, 17, 23, 236))
+                    .stroke(Stroke::new(1.0, theme::BORDER))
+                    .corner_radius(14)
+                    .inner_margin(egui::Margin::symmetric(18, 12))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        self.transport_controls(
+                            ui,
+                            snapshot,
+                            &mut seek_preview,
+                            self.previous_queue_index(),
+                            self.next_queue_index(),
+                            &mut actions,
+                        );
+                    });
+            });
+            self.seek_preview = seek_preview;
+        }
+
+        if mixer_shown {
+            let mixer_height = 252.0;
+            let mixer_rect = Rect::from_min_size(
+                pos2(
+                    bounds.right() - 352.0 - pad - settings_room,
+                    (bar_rect.top() - mixer_height - 10.0).max(bounds.top() + pad + 60.0),
+                ),
+                vec2(352.0, mixer_height),
+            );
+            ui_at(ctx, "player-mixer", mixer_rect, |ui| {
+                egui::Frame::new()
+                    .fill(Color32::from_rgba_unmultiplied(14, 17, 23, 244))
+                    .stroke(Stroke::new(1.0, theme::BORDER))
+                    .corner_radius(14)
+                    .inner_margin(egui::Margin::symmetric(16, 12))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.set_height(ui.available_height());
+                        self.mixer_panel(ui, snapshot, &mut actions);
+                    });
+            });
+        }
+
+        if self.settings_open {
+            let panel_rect = Rect::from_min_size(
+                pos2(bounds.right() - 310.0 - pad, pad),
+                vec2(310.0, bounds.height() - pad * 2.0),
+            );
+            ui_at(ctx, "player-settings", panel_rect, |ui| {
+                egui::Frame::new()
+                    .fill(Color32::from_rgba_unmultiplied(14, 17, 23, 248))
+                    .stroke(Stroke::new(1.0, theme::BORDER))
+                    .corner_radius(14)
+                    .inner_margin(egui::Margin::symmetric(18, 16))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.set_height(ui.available_height());
+                        self.settings_overlay(ui, &mut actions);
+                    });
+            });
+        }
+
+        // Keep the bar from vanishing mid-drag.
+        if ctx.is_pointer_over_egui() {
+            self.controls_touched_at = Instant::now();
+        }
+
+        self.run_actions(actions, ctx);
+    }
+
+    /// Compact settings for the floating panel: engine status, library location
+    /// and the shortcut cheatsheet.
+    fn settings_overlay(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(icon::GEAR_SIX)
+                    .size(16.0)
+                    .color(theme::ACCENT),
+            );
+            ui.label(RichText::new("Settings").size(15.0).strong());
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if icon_button(ui, icon::X, 26.0, "Close (S)", true, None) {
+                    actions.push(Action::ToggleSettings);
+                }
+            });
+        });
+        ui.add_space(8.0);
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.label(RichText::new("PLAYBACK").size(9.5).color(theme::TEXT_FAINT));
+                hyper_ui_row(
+                    ui,
+                    "Engine",
+                    if self.player.is_some() {
+                        "libmpv ready"
+                    } else {
+                        "unavailable"
+                    },
+                );
+                if let Some(player) = &self.player {
+                    hyper_ui_row(ui, "Client API", &{
+                        let (major, minor) = player.client_api_version();
+                        format!("{major}.{minor}")
+                    });
+                    hyper_ui_row(
+                        ui,
+                        "Video",
+                        if self.fullscreen {
+                            "fullscreen"
+                        } else {
+                            "windowed"
+                        },
+                    );
+                }
+                ui.add_space(10.0);
+                ui.label(RichText::new("LIBRARY").size(9.5).color(theme::TEXT_FAINT));
+                if let Some(library) = &self.library {
+                    hyper_ui_row(
+                        ui,
+                        "Folders",
+                        &format!("{} playlists", self.playlists.len()),
+                    );
+                    hyper_ui_row(
+                        ui,
+                        "In progress",
+                        &format!("{} items", self.continue_items.len()),
+                    );
+                    let db = library.path().display().to_string();
+                    ui.add(
+                        egui::Label::new(RichText::new(db).size(10.5).color(theme::TEXT_FAINT))
+                            .truncate(),
+                    );
+                }
+                ui.add_space(10.0);
+                ui.label(
+                    RichText::new("SHORTCUTS")
+                        .size(9.5)
+                        .color(theme::TEXT_FAINT),
+                );
+                egui::Grid::new("ely-overlay-shortcuts")
+                    .num_columns(2)
+                    .spacing([14.0, 5.0])
+                    .show(ui, |ui| {
+                        for (key, what) in [
+                            ("Space / K", "Play or pause"),
+                            ("← / →", "Seek 5 s"),
+                            ("Shift + ← / →", "Seek 1 s"),
+                            ("↑ / ↓", "Volume"),
+                            ("M", "Mute"),
+                            ("A", "Audio mixer"),
+                            ("Tab", "Panels"),
+                            ("S", "This panel"),
+                            ("P / N", "Previous / next"),
+                            ("F / F11", "Fullscreen"),
+                            ("[ / ]", "Speed"),
+                            ("Ctrl + O", "Open file"),
+                        ] {
+                            ui.label(
+                                RichText::new(key)
+                                    .size(11.0)
+                                    .monospace()
+                                    .color(theme::TEXT_MUTED),
+                            );
+                            ui.label(RichText::new(what).size(11.0).color(theme::TEXT_FAINT));
+                            ui.end_row();
+                        }
+                    });
+            });
     }
 
     /// Per-track mixer: every audio track at once, each with mute and gain.
@@ -1745,17 +2152,6 @@ impl ElyApp {
                     .color(theme::ACCENT),
             );
             ui.label(RichText::new("Audio mixer").size(14.0).strong());
-            ui.label(
-                RichText::new(if mixing {
-                    format!("{audible} of {} tracks playing at once", audio.len())
-                } else if audible == 1 {
-                    "1 track playing".to_owned()
-                } else {
-                    "All tracks muted".to_owned()
-                })
-                .size(12.0)
-                .color(theme::TEXT_MUTED),
-            );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui
                     .add(
@@ -1771,38 +2167,39 @@ impl ElyApp {
                 {
                     actions.push(Action::ToggleMixer);
                 }
-                if ui
-                    .add(
-                        egui::Button::new(
-                            RichText::new("Reset").size(11.5).color(theme::TEXT_MUTED),
-                        )
-                        .fill(Color32::TRANSPARENT)
-                        .stroke(Stroke::new(1.0, theme::BORDER))
-                        .corner_radius(7),
-                    )
+            });
+        });
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.label(
+                RichText::new(if mixing {
+                    format!("{audible} of {} tracks playing at once", audio.len())
+                } else if audible == 1 {
+                    "1 track playing".to_owned()
+                } else {
+                    "All tracks muted".to_owned()
+                })
+                .size(11.5)
+                .color(theme::TEXT_MUTED),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if small_text_button(
+                    ui,
+                    if audible == 0 {
+                        "Unmute all"
+                    } else {
+                        "Mute all"
+                    },
+                )
+                .clicked()
+                {
+                    actions.push(Action::MuteAllMixTracks(audible > 0));
+                }
+                if small_text_button(ui, "Reset")
                     .on_hover_text("Restore the default track mix for this file")
                     .clicked()
                 {
                     actions.push(Action::ResetMixTracks);
-                }
-                if ui
-                    .add(
-                        egui::Button::new(
-                            RichText::new(if audible == 0 {
-                                "Unmute all"
-                            } else {
-                                "Mute all"
-                            })
-                            .size(11.5)
-                            .color(theme::TEXT_MUTED),
-                        )
-                        .fill(Color32::TRANSPARENT)
-                        .stroke(Stroke::new(1.0, theme::BORDER))
-                        .corner_radius(7),
-                    )
-                    .clicked()
-                {
-                    actions.push(Action::MuteAllMixTracks(audible > 0));
                 }
             });
         });
@@ -1832,7 +2229,7 @@ impl ElyApp {
 
         ui.add_space(6.0);
         egui::ScrollArea::vertical()
-            .max_height(190.0)
+            .max_height(160.0)
             .auto_shrink([false, true])
             .show(ui, |ui| {
                 for track in &audio {
@@ -1844,11 +2241,11 @@ impl ElyApp {
                         let toggle = ui.add(
                             egui::Button::new(
                                 RichText::new(if enabled {
-                                    format!("{}  On", icon::SPEAKER_HIGH)
+                                    icon::SPEAKER_HIGH
                                 } else {
-                                    format!("{}  Off", icon::SPEAKER_SLASH)
+                                    icon::SPEAKER_SLASH
                                 })
-                                .size(11.5)
+                                .size(13.0)
                                 .color(if enabled {
                                     theme::TEXT
                                 } else {
@@ -1869,44 +2266,43 @@ impl ElyApp {
                                 },
                             ))
                             .corner_radius(8)
-                            .min_size(Vec2::new(74.0, 28.0)),
+                            .min_size(Vec2::new(30.0, 26.0)),
                         );
                         if toggle.clicked() {
                             actions.push(Action::ToggleMixTrack(track.id));
                         }
 
-                        ui.add_sized(
-                            [ui.available_width() - 232.0, 20.0],
-                            egui::Label::new(
-                                RichText::new(track.display_label())
-                                    .size(12.5)
-                                    .color(if enabled {
-                                        theme::TEXT
-                                    } else {
-                                        theme::TEXT_MUTED
-                                    }),
-                            )
-                            .truncate(),
-                        );
-
-                        let detail = match (&track.codec, track.audio_channels) {
-                            (Some(codec), Some(channels)) => {
-                                format!("{} · {}ch", codec.to_uppercase(), channels)
-                            }
-                            (Some(codec), None) => codec.to_uppercase(),
-                            _ => String::new(),
-                        };
-                        ui.add_sized(
-                            [54.0, 18.0],
-                            egui::Label::new(
-                                RichText::new(detail).size(10.5).color(theme::TEXT_FAINT),
-                            )
-                            .truncate(),
+                        let label = track.display_label();
+                        let label_width = (ui.available_width() - 132.0).max(48.0);
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(label_width, 18.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.add(
+                                    egui::Label::new(RichText::new(&label).size(12.0).color(
+                                        if enabled {
+                                            theme::TEXT
+                                        } else {
+                                            theme::TEXT_MUTED
+                                        },
+                                    ))
+                                    .truncate(),
+                                )
+                                .on_hover_text(
+                                    match (&track.codec, track.audio_channels) {
+                                        (Some(codec), Some(channels)) => {
+                                            format!("{} · {}ch", codec.to_uppercase(), channels)
+                                        }
+                                        (Some(codec), None) => codec.to_uppercase(),
+                                        _ => label.clone(),
+                                    },
+                                );
+                            },
                         );
 
                         let mut value = gain;
                         let slider = ui.add_sized(
-                            [116.0, 20.0],
+                            [80.0, 18.0],
                             egui::Slider::new(&mut value, 0.0..=MAX_GAIN)
                                 .show_value(false)
                                 .trailing_fill(true),
@@ -1918,7 +2314,7 @@ impl ElyApp {
                             });
                         }
                         ui.add_sized(
-                            [42.0, 18.0],
+                            [44.0, 16.0],
                             egui::Label::new(
                                 RichText::new(gain_label(gain))
                                     .size(10.5)
@@ -1927,7 +2323,7 @@ impl ElyApp {
                             ),
                         );
                     });
-                    ui.add_space(3.0);
+                    ui.add_space(2.0);
                 }
             });
     }
@@ -2705,6 +3101,33 @@ impl ElyApp {
     }
 }
 
+/// Runs `content` in a fixed screen rect on a foreground layer, so overlays
+/// float above the video without disturbing the layout.
+fn ui_at(ctx: &egui::Context, id: &str, rect: Rect, content: impl FnOnce(&mut egui::Ui)) {
+    egui::Area::new(egui::Id::unique(id))
+        .order(egui::Order::Foreground)
+        .fixed_pos(rect.min)
+        .interactable(true)
+        .show(ctx, |ui| {
+            ui.set_min_size(rect.size());
+            ui.set_max_size(rect.size());
+            content(ui);
+        });
+}
+
+/// Label/value pair used by the floating settings panel.
+fn hyper_ui_row(ui: &mut egui::Ui, label: &str, value: &str) {
+    ui.horizontal(|ui| {
+        ui.add_sized(
+            [92.0, 18.0],
+            egui::Label::new(RichText::new(label).size(11.5).color(theme::TEXT_FAINT)),
+        );
+        ui.add(
+            egui::Label::new(RichText::new(value).size(11.5).color(theme::TEXT_MUTED)).truncate(),
+        );
+    });
+}
+
 fn startup_path() -> Option<PathBuf> {
     std::env::args_os().skip(1).find_map(|arg| {
         let text = arg.to_string_lossy();
@@ -2822,6 +3245,15 @@ fn surface_button(ui: &mut egui::Ui, label: &str, glyph: &str) -> egui::Response
         .stroke(Stroke::new(1.0, theme::BORDER))
         .corner_radius(9)
         .min_size(Vec2::new(0.0, 34.0)),
+    )
+}
+
+fn small_text_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    ui.add(
+        egui::Button::new(RichText::new(label).size(11.0).color(theme::TEXT_MUTED))
+            .fill(Color32::TRANSPARENT)
+            .stroke(Stroke::new(1.0, theme::BORDER))
+            .corner_radius(7),
     )
 }
 
