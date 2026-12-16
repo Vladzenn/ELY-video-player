@@ -8,7 +8,7 @@ ELY aims to pair mpv's playback quality with:
 - **Folder playlists** — add a folder as a playlist, rescan it, and keep your place.
 - **Watched tracking** — resume positions, watched state, and a Continue Watching view shared across playlists.
 
-> Status: early development. Single-file playback plus folder playlists, resume/watched tracking and Continue Watching are working; multitrack audio mixing is the next milestone.
+> Status: early development. Single-file playback, folder playlists, resume/watched tracking, Continue Watching and multitrack audio mixing are working; broader mpv feature parity is next.
 
 ## Stack
 
@@ -58,6 +58,19 @@ cargo test --all-targets
 - **Resume and watched state** — playback position is saved per file (shared between playlists and direct single-file opens) and resumed unless the file is nearly finished. Files within the trailing 5% (capped for short clips) or 10 seconds count as watched.
 - **Continue Watching** — Home lists in-progress items with their remaining time and collection; click a card to resume. `Play all` starts from the first unwatched item, and the queue automatically advances when a file finishes.
 - Progress, playlists and settings are stored in `%APPDATA%\ELY Video Player\library.db`. Set `ELY_DATA_DIR` to use a different profile directory (handy for testing).
+
+## Multitrack audio
+
+mpv normally plays a single audio track. ELY builds an FFmpeg `lavfi-complex` graph instead, so every track is decoded and summed at once — made for OBS multitrack recordings, where the microphone, game and music sit on separate tracks.
+
+- Open the mixer with the sliders button in the transport bar, or press `A`.
+- Every audio track gets its own on/off toggle and a gain fader from silence to +6 dB. Toggling and fading are applied live: the file keeps playing and its position is untouched.
+- Tracks without language tags (typical OBS output) all start audible. Files with several languages start on the default track only, so a menu of dubs is not played over itself; turn on the others when you want them.
+- A limiter sits on the summed output, so several loud tracks do not clip.
+- The mix is remembered per file, so reopening a recording restores the same track setup.
+- `Audio-add` style extra tracks work too: mpv's external audio is mixed like a built-in track.
+
+Current limits: each file starts in its saved or default layout (per-playlist presets are not implemented yet), and the mixer is a separate panel rather than a fader strip inside the transport bar.
 
 ## Roadmap
 

@@ -19,6 +19,7 @@ use super::ffi::{
     MpvApi, MpvEvent, MpvEventEndFile, MpvEventLogMessage, MpvEventProperty, MpvHandle, MpvNode,
     MpvNodeUnion, MpvValue, WakeupFn, cstring, node_to_value,
 };
+use super::mixer::{AudioMix, TrackMix};
 
 /// Options applied before `mpv_initialize`.
 const BASE_OPTIONS: &[(&str, &str)] = &[
@@ -127,6 +128,10 @@ pub struct PlayerSnapshot {
     pub video_width: Option<u32>,
     pub video_height: Option<u32>,
     pub tracks: Vec<TrackInfo>,
+    /// Multitrack audio configuration for the current file.
+    pub audio_mix: AudioMix,
+    /// `lavfi-complex` errors reported by mpv while applying the mix.
+    pub mix_error: Option<String>,
 }
 
 impl Default for PlayerSnapshot {
@@ -148,6 +153,8 @@ impl Default for PlayerSnapshot {
             video_width: None,
             video_height: None,
             tracks: Vec::new(),
+            audio_mix: AudioMix::default(),
+            mix_error: None,
         }
     }
 }
@@ -212,6 +219,10 @@ pub struct Player {
     pending_seek: Option<f64>,
     logs: VecDeque<String>,
     shutdown: bool,
+    /// Mix queued by the caller, applied once the file's tracks are known.
+    pending_mix: Option<AudioMix>,
+    /// The graph currently set on mpv; empty when normal track selection applies.
+    applied_graph: String,
 }
 
 impl Player {
@@ -242,6 +253,8 @@ impl Player {
             pending_seek: None,
             logs: VecDeque::new(),
             shutdown: false,
+            pending_mix: None,
+            applied_graph: String::new(),
         };
 
         player.configure(extra_options)?;
@@ -357,6 +370,8 @@ impl Player {
 
         // A previous pause state would otherwise carry over to the new file.
         let _ = self.set_property_flag("pause", false);
+        // Drop the old graph; a queued mix is applied once the new tracks exist.
+        self.clear_audio_mix_state();
         Ok(())
     }
 
@@ -366,6 +381,153 @@ impl Player {
             return Ok(());
         };
         self.open(&path)
+    }
+
+    /// Queues or applies a multitrack mix. Returns the mix actually in effect.
+    ///
+    /// The mix is applied immediately when the file's tracks are known; otherwise
+    /// it is held until `MPV_EVENT_FILE_LOADED`, so opening a file and choosing a
+    /// mix in the same frame works.
+    pub fn set_audio_mix(&mut self, mix: AudioMix) -> AudioMix {
+        // Keep only tracks this file actually has, in the file's track order.
+        let available = self.audio_track_ids();
+        let filtered: Vec<TrackMix> = if available.is_empty() {
+            mix.tracks
+        } else {
+            let mut tracks: Vec<TrackMix> = self
+                .snapshot
+                .tracks
+                .iter()
+                .filter(|track| track.kind == "audio")
+                .filter_map(|track| {
+                    mix.tracks
+                        .iter()
+                        .find(|entry| entry.id == track.id)
+                        .copied()
+                })
+                .collect();
+            if tracks.is_empty() {
+                tracks = mix.tracks;
+            }
+            tracks
+        };
+        let mix = AudioMix::new(filtered);
+        self.snapshot.mix_error = None;
+
+        if self.snapshot.loading || self.snapshot.tracks.is_empty() {
+            self.pending_mix = Some(mix.clone());
+            self.snapshot.audio_mix = mix.clone();
+            return mix;
+        }
+
+        self.pending_mix = None;
+        let mix = self.apply_mix(mix);
+        self.snapshot.audio_mix = mix.clone();
+        mix
+    }
+
+    /// Turns the mixer off and restores mpv's own audio track selection.
+    pub fn reset_audio_mix(&mut self) {
+        self.pending_mix = Some(AudioMix::default());
+        self.applied_graph.clear();
+        self.snapshot.audio_mix = AudioMix::default();
+        self.snapshot.mix_error = None;
+        let _ = self.set_property_string("lavfi-complex", "");
+    }
+
+    /// The mix currently in effect, for seeding the per-file UI state.
+    pub fn audio_mix(&self) -> &AudioMix {
+        &self.snapshot.audio_mix
+    }
+
+    /// Adds an external audio file as an extra track (commentary, a second
+    /// recording, a dub). The mixer can then include it in the simultaneous mix.
+    pub fn add_audio_track(&mut self, path: &Path, title: Option<&str>) -> Result<(), String> {
+        let path_str = path.to_string_lossy().into_owned();
+        let title = title
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                path.file_stem()
+                    .map(|stem| stem.to_string_lossy().into_owned())
+            })
+            .unwrap_or_else(|| "Audio track".to_owned());
+        self.command(&["audio-add", &path_str, "select", &title, "und"])?;
+        Ok(())
+    }
+
+    fn audio_track_ids(&self) -> Vec<i64> {
+        self.snapshot
+            .tracks
+            .iter()
+            .filter(|track| track.kind == "audio")
+            .map(|track| track.id)
+            .collect()
+    }
+
+    /// Sets (or clears) `lavfi-complex` to match `mix`, verifying the ids first.
+    fn apply_mix(&mut self, mut mix: AudioMix) -> AudioMix {
+        let available = self.audio_track_ids();
+        if !available.is_empty() {
+            mix.tracks.retain(|track| available.contains(&track.id));
+        }
+        if mix.tracks.is_empty() {
+            self.applied_graph.clear();
+            let _ = self.set_property_string("lavfi-complex", "");
+            return mix;
+        }
+
+        let Some(graph) = mix.graph() else {
+            self.applied_graph.clear();
+            let _ = self.set_property_string("lavfi-complex", "");
+            return mix;
+        };
+
+        match self.set_property_string("lavfi-complex", &graph) {
+            Ok(()) => {
+                self.applied_graph = graph;
+                self.snapshot.mix_error = None;
+            }
+            Err(error) => {
+                // Fall back to ordinary playback so audio keeps working.
+                self.applied_graph.clear();
+                let _ = self.set_property_string("lavfi-complex", "");
+                self.snapshot.mix_error = Some(error.clone());
+                self.push_log(format!("audio mix rejected: {error}"));
+            }
+        }
+        mix
+    }
+
+    /// Applies a queued mix once `MPV_EVENT_FILE_LOADED` reports the new tracks.
+    fn flush_pending_mix(&mut self) {
+        let Some(mix) = self.pending_mix.take() else {
+            return;
+        };
+        let mix = self.apply_mix(mix);
+        self.snapshot.audio_mix = mix;
+    }
+
+    /// mpv drops `lavfi-complex` when the audio output is reconfigured. Since one of
+    /// our own graph changes triggers that event, remember the graph we set so the
+    /// mix is restored without fighting the player in a loop.
+    fn reapply_mix_after_track_change(&mut self) {
+        if self.pending_mix.is_some() || self.applied_graph.is_empty() {
+            return;
+        }
+        if self.get_property_string("lavfi-complex").is_none() {
+            let graph = self.applied_graph.clone();
+            if self.set_property_string("lavfi-complex", &graph).is_err() {
+                self.applied_graph.clear();
+            }
+        }
+    }
+
+    fn clear_audio_mix_state(&mut self) {
+        self.pending_mix = None;
+        self.applied_graph.clear();
+        self.snapshot.audio_mix = AudioMix::default();
+        self.snapshot.mix_error = None;
+        let _ = self.set_property_string("lavfi-complex", "");
     }
 
     pub fn stop(&mut self) {
@@ -383,6 +545,7 @@ impl Player {
         self.snapshot.video_height = None;
         self.snapshot.tracks.clear();
         self.pending_seek = None;
+        self.clear_audio_mix_state();
     }
 
     pub fn toggle_pause(&mut self) {
@@ -522,9 +685,14 @@ impl Player {
                         let _ = self.command(&["seek", &arg, "absolute+exact"]);
                     }
                 }
+                self.flush_pending_mix();
             }
             MPV_EVENT_END_FILE => self.handle_end_file(event),
-            MPV_EVENT_VIDEO_RECONFIG | MPV_EVENT_AUDIO_RECONFIG => self.refresh_metadata(),
+            MPV_EVENT_VIDEO_RECONFIG => self.refresh_metadata(),
+            MPV_EVENT_AUDIO_RECONFIG => {
+                self.refresh_metadata();
+                self.reapply_mix_after_track_change();
+            }
             MPV_EVENT_LOG_MESSAGE => self.handle_log_message(event),
             MPV_EVENT_SHUTDOWN => {
                 self.shutdown = true;
@@ -766,6 +934,16 @@ impl Player {
         self.check_property_result(name, rc)
     }
 
+    fn set_property_string(&self, name: &str, value: &str) -> Result<(), String> {
+        let name_c = cstring(name)?;
+        let value_c = cstring(value)?;
+        // SAFETY: both strings are NUL-terminated and outlive the call.
+        let rc = unsafe {
+            (self.api.set_property_string)(self.handle, name_c.as_ptr(), value_c.as_ptr())
+        };
+        self.check_property_result(name, rc)
+    }
+
     fn check_property_result(&self, name: &str, rc: c_int) -> Result<(), String> {
         if rc < 0 {
             Err(format!(
@@ -812,6 +990,27 @@ impl Player {
             Err(self.api.error_string(rc))
         } else {
             Ok(value)
+        }
+    }
+
+    /// Reads a string property; `None` when unset or empty.
+    fn get_property_string(&self, name: &str) -> Option<String> {
+        let name_c = cstring(name).ok()?;
+        // SAFETY: the returned pointer is allocated by mpv and freed with mpv_free.
+        let ptr = unsafe { (self.api.get_property_string)(self.handle, name_c.as_ptr()) };
+        if ptr.is_null() {
+            return None;
+        }
+        // SAFETY: mpv returned a NUL-terminated string we now own.
+        let text = unsafe { CStr::from_ptr(ptr) }
+            .to_string_lossy()
+            .into_owned();
+        unsafe { (self.api.free)(ptr.cast::<c_void>()) };
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_owned())
         }
     }
 

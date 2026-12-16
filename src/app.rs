@@ -14,7 +14,10 @@ use egui_phosphor::regular as icon;
 use crate::library::{
     ContinueItem, Library, MediaItem, PlaylistSummary, is_audio_path, is_finished, title_for_path,
 };
-use crate::player::{PlaybackPhase, Player, PlayerSnapshot, RenderContext, RenderState, render};
+use crate::player::{
+    AudioMix, MAX_GAIN, PlaybackPhase, Player, PlayerSnapshot, RenderContext, RenderState,
+    TrackInfo, default_mix, render,
+};
 use crate::theme;
 
 const AUTO_ADVANCE_DELAY: Duration = Duration::from_millis(1600);
@@ -71,6 +74,10 @@ pub struct ElyApp {
     saved_speed: f64,
     saved_mute: bool,
     last_settings_save: Instant,
+
+    mixer_open: bool,
+    /// File whose saved/default mix was last applied to the engine.
+    mix_seeded_for: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -118,6 +125,14 @@ enum Action {
         media_id: i64,
         watched: bool,
     },
+    ToggleMixer,
+    ToggleMixTrack(i64),
+    SetMixGain {
+        id: i64,
+        gain: f32,
+    },
+    MuteAllMixTracks(bool),
+    ResetMixTracks,
 }
 
 impl ElyApp {
@@ -159,6 +174,8 @@ impl ElyApp {
             saved_speed: 1.0,
             saved_mute: false,
             last_settings_save: now,
+            mixer_open: false,
+            mix_seeded_for: None,
         };
         // The library is opened first so persisted volume/speed can be applied to mpv.
         app.initialize_library();
@@ -465,6 +482,75 @@ impl ElyApp {
         }
     }
 
+    // ----- Multitrack audio mixing -----------------------------------------
+
+    /// Applies `change` to the current mix and pushes it to the engine.
+    fn update_mix(&mut self, change: impl FnOnce(&mut AudioMix)) {
+        let Some(player) = self.player.as_mut() else {
+            return;
+        };
+        let mut mix = player.audio_mix().clone();
+        change(&mut mix);
+        let applied = player.set_audio_mix(mix);
+        let path = player.snapshot().current_file.clone();
+        if let Some(path) = path {
+            self.store_mix(&path, &applied);
+        }
+    }
+
+    /// Chooses the mix for a newly loaded file: the stored one if the user set
+    /// it before, otherwise the default (mix OBS-style tracks, first language
+    /// track for multi-language files).
+    fn seed_audio_mix(&mut self, force_default: bool) {
+        let Some(snapshot) = self.player.as_ref().map(|player| player.snapshot().clone()) else {
+            return;
+        };
+        let Some(path) = snapshot.current_file.clone() else {
+            return;
+        };
+        let has_audio = snapshot.tracks.iter().any(|track| track.kind == "audio");
+        if !has_audio {
+            self.mix_seeded_for = Some(path);
+            return;
+        }
+
+        let stored = if force_default {
+            None
+        } else {
+            self.current_media_id()
+                .and_then(|id| {
+                    self.library
+                        .as_ref()
+                        .and_then(|library| library.audio_mix(id).ok().flatten())
+                })
+                .and_then(|spec| AudioMix::parse(&spec))
+        };
+
+        let mix = stored.unwrap_or_else(|| default_mix(&snapshot.tracks));
+        let Some(applied) = self.player.as_mut().map(|player| player.set_audio_mix(mix)) else {
+            return;
+        };
+        self.mix_seeded_for = Some(path.clone());
+        self.store_mix(&path, &applied);
+    }
+
+    /// Writes the mix for `path` to the library, keyed like playback progress.
+    fn store_mix(&self, path: &std::path::Path, mix: &AudioMix) {
+        let Some(library) = &self.library else {
+            return;
+        };
+        // Resolve the row by path so single-file opens persist their mix too.
+        let Ok(state) = library.upsert_media(path) else {
+            return;
+        };
+        let spec = if mix.tracks.is_empty() {
+            None
+        } else {
+            Some(mix.serialize())
+        };
+        let _ = library.set_audio_mix(state.id, spec.as_deref());
+    }
+
     fn open_playlist(&mut self, playlist_id: i64) {
         self.selected_playlist = Some(playlist_id);
         self.confirm_remove = None;
@@ -734,6 +820,13 @@ impl ElyApp {
         let phase = snapshot.phase();
         let previous = self.last_phase;
 
+        // Pick the mix for a newly loaded file once its tracks are known.
+        if matches!(phase, PlaybackPhase::Playing | PlaybackPhase::Paused)
+            && self.mix_seeded_for.as_deref() != snapshot.current_file.as_deref()
+        {
+            self.seed_audio_mix(false);
+        }
+
         if phase != previous {
             match (previous, phase) {
                 (PlaybackPhase::Loading, PlaybackPhase::Playing | PlaybackPhase::Paused) => {
@@ -851,6 +944,16 @@ impl ElyApp {
             } => self.play_continue(playlist_id, media_id),
             Action::PlayAll(playlist_id) => self.play_all(playlist_id),
             Action::ToggleWatched { media_id, watched } => self.toggle_watched(media_id, watched),
+            Action::ToggleMixer => self.mixer_open = !self.mixer_open,
+            Action::ToggleMixTrack(id) => self.update_mix(|mix| mix.toggle(id)),
+            Action::SetMixGain { id, gain } => self.update_mix(|mix| mix.set_gain(id, gain)),
+            Action::MuteAllMixTracks(muted) => {
+                self.update_mix(|mix| mix.set_all_enabled(!muted));
+            }
+            Action::ResetMixTracks => {
+                self.mix_seeded_for = None;
+                self.seed_audio_mix(true);
+            }
         }
     }
 
@@ -1012,6 +1115,20 @@ impl ElyApp {
                 egui::Key::N => {
                     if !repeat {
                         self.go_next();
+                    }
+                }
+                egui::Key::A => {
+                    if !repeat {
+                        let has_audio = self.player.as_ref().is_some_and(|player| {
+                            player
+                                .snapshot()
+                                .tracks
+                                .iter()
+                                .any(|track| track.kind == "audio")
+                        });
+                        if has_audio {
+                            self.mixer_open = !self.mixer_open;
+                        }
                     }
                 }
                 egui::Key::Home => {
@@ -1512,7 +1629,12 @@ impl ElyApp {
         ui.add_space(10.0);
         self.notice_banner(ui);
 
-        let controls_reserve = 128.0;
+        let controls_reserve =
+            if self.mixer_open && snapshot.tracks.iter().any(|track| track.kind == "audio") {
+                128.0 + 232.0
+            } else {
+                128.0
+            };
         let stage_height = (ui.available_height() - controls_reserve).max(150.0);
         let stage_size = Vec2::new(ui.available_width(), stage_height);
         let (stage_rect, stage_response) = ui.allocate_exact_size(stage_size, Sense::click());
@@ -1590,7 +1712,224 @@ impl ElyApp {
             });
         self.seek_preview = seek_preview;
 
+        if self.mixer_open && snapshot.tracks.iter().any(|track| track.kind == "audio") {
+            ui.add_space(10.0);
+            egui::Frame::new()
+                .fill(theme::PANEL)
+                .stroke(Stroke::new(1.0, theme::BORDER))
+                .corner_radius(14)
+                .inner_margin(egui::Margin::symmetric(18, 14))
+                .show(ui, |ui| {
+                    self.mixer_panel(ui, snapshot, &mut actions);
+                });
+        }
+
         self.run_actions(actions, ui.ctx());
+    }
+
+    /// Per-track mixer: every audio track at once, each with mute and gain.
+    fn mixer_panel(&self, ui: &mut egui::Ui, snapshot: &PlayerSnapshot, actions: &mut Vec<Action>) {
+        let mix = &snapshot.audio_mix;
+        let audio: Vec<&TrackInfo> = snapshot
+            .tracks
+            .iter()
+            .filter(|track| track.kind == "audio")
+            .collect();
+        let audible = mix.audible_count();
+        let mixing = audible > 1;
+
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(icon::SLIDERS_HORIZONTAL)
+                    .size(16.0)
+                    .color(theme::ACCENT),
+            );
+            ui.label(RichText::new("Audio mixer").size(14.0).strong());
+            ui.label(
+                RichText::new(if mixing {
+                    format!("{audible} of {} tracks playing at once", audio.len())
+                } else if audible == 1 {
+                    "1 track playing".to_owned()
+                } else {
+                    "All tracks muted".to_owned()
+                })
+                .size(12.0)
+                .color(theme::TEXT_MUTED),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new("Close").size(11.5).color(theme::TEXT_MUTED),
+                        )
+                        .fill(Color32::TRANSPARENT)
+                        .stroke(Stroke::new(1.0, theme::BORDER))
+                        .corner_radius(7),
+                    )
+                    .on_hover_text("Close the mixer (A)")
+                    .clicked()
+                {
+                    actions.push(Action::ToggleMixer);
+                }
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new("Reset").size(11.5).color(theme::TEXT_MUTED),
+                        )
+                        .fill(Color32::TRANSPARENT)
+                        .stroke(Stroke::new(1.0, theme::BORDER))
+                        .corner_radius(7),
+                    )
+                    .on_hover_text("Restore the default track mix for this file")
+                    .clicked()
+                {
+                    actions.push(Action::ResetMixTracks);
+                }
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new(if audible == 0 {
+                                "Unmute all"
+                            } else {
+                                "Mute all"
+                            })
+                            .size(11.5)
+                            .color(theme::TEXT_MUTED),
+                        )
+                        .fill(Color32::TRANSPARENT)
+                        .stroke(Stroke::new(1.0, theme::BORDER))
+                        .corner_radius(7),
+                    )
+                    .clicked()
+                {
+                    actions.push(Action::MuteAllMixTracks(audible > 0));
+                }
+            });
+        });
+
+        if !mixing && audio.len() > 1 {
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new(
+                    "Turn on more tracks to play them together — handy for OBS multitrack recordings or extra commentary.",
+                )
+                .size(11.5)
+                .color(theme::TEXT_FAINT),
+            );
+        }
+
+        if let Some(error) = &snapshot.mix_error {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!(
+                    "{}  Mixer unavailable: {error}",
+                    icon::WARNING_CIRCLE
+                ))
+                .size(11.5)
+                .color(theme::DANGER),
+            );
+        }
+
+        ui.add_space(6.0);
+        egui::ScrollArea::vertical()
+            .max_height(190.0)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                for track in &audio {
+                    let entry = mix.tracks.iter().find(|entry| entry.id == track.id);
+                    let enabled = entry.map(|entry| entry.enabled).unwrap_or(false);
+                    let gain = entry.map(|entry| entry.gain).unwrap_or(1.0);
+
+                    ui.horizontal(|ui| {
+                        let toggle = ui.add(
+                            egui::Button::new(
+                                RichText::new(if enabled {
+                                    format!("{}  On", icon::SPEAKER_HIGH)
+                                } else {
+                                    format!("{}  Off", icon::SPEAKER_SLASH)
+                                })
+                                .size(11.5)
+                                .color(if enabled {
+                                    theme::TEXT
+                                } else {
+                                    theme::TEXT_FAINT
+                                }),
+                            )
+                            .fill(if enabled {
+                                theme::ACCENT_SOFT
+                            } else {
+                                Color32::TRANSPARENT
+                            })
+                            .stroke(Stroke::new(
+                                1.0,
+                                if enabled {
+                                    theme::ACCENT
+                                } else {
+                                    theme::BORDER
+                                },
+                            ))
+                            .corner_radius(8)
+                            .min_size(Vec2::new(74.0, 28.0)),
+                        );
+                        if toggle.clicked() {
+                            actions.push(Action::ToggleMixTrack(track.id));
+                        }
+
+                        ui.add_sized(
+                            [ui.available_width() - 232.0, 20.0],
+                            egui::Label::new(
+                                RichText::new(track.display_label())
+                                    .size(12.5)
+                                    .color(if enabled {
+                                        theme::TEXT
+                                    } else {
+                                        theme::TEXT_MUTED
+                                    }),
+                            )
+                            .truncate(),
+                        );
+
+                        let detail = match (&track.codec, track.audio_channels) {
+                            (Some(codec), Some(channels)) => {
+                                format!("{} · {}ch", codec.to_uppercase(), channels)
+                            }
+                            (Some(codec), None) => codec.to_uppercase(),
+                            _ => String::new(),
+                        };
+                        ui.add_sized(
+                            [54.0, 18.0],
+                            egui::Label::new(
+                                RichText::new(detail).size(10.5).color(theme::TEXT_FAINT),
+                            )
+                            .truncate(),
+                        );
+
+                        let mut value = gain;
+                        let slider = ui.add_sized(
+                            [116.0, 20.0],
+                            egui::Slider::new(&mut value, 0.0..=MAX_GAIN)
+                                .show_value(false)
+                                .trailing_fill(true),
+                        );
+                        if slider.changed() {
+                            actions.push(Action::SetMixGain {
+                                id: track.id,
+                                gain: value,
+                            });
+                        }
+                        ui.add_sized(
+                            [42.0, 18.0],
+                            egui::Label::new(
+                                RichText::new(gain_label(gain))
+                                    .size(10.5)
+                                    .monospace()
+                                    .color(theme::TEXT_MUTED),
+                            ),
+                        );
+                    });
+                    ui.add_space(3.0);
+                }
+            });
     }
 
     fn audio_stage(&self, ui: &mut egui::Ui, rect: Rect, snapshot: &PlayerSnapshot) {
@@ -1807,6 +2146,22 @@ impl ElyApp {
                     None,
                 ) {
                     actions.push(Action::ToggleFullscreen);
+                }
+                ui.add_space(2.0);
+
+                if icon_button(
+                    ui,
+                    icon::SLIDERS_HORIZONTAL,
+                    32.0,
+                    "Audio mixer (A)",
+                    snapshot.tracks.iter().any(|track| track.kind == "audio"),
+                    Some(if self.mixer_open {
+                        theme::ACCENT
+                    } else {
+                        theme::TEXT_MUTED
+                    }),
+                ) {
+                    actions.push(Action::ToggleMixer);
                 }
                 ui.add_space(2.0);
 
@@ -2305,6 +2660,7 @@ impl ElyApp {
                                 shortcut_row(ui, "Shift + ← / →", "Seek 1 second");
                                 shortcut_row(ui, "↑ / ↓", "Volume up / down");
                                 shortcut_row(ui, "M", "Mute");
+                                shortcut_row(ui, "A", "Audio mixer");
                                 shortcut_row(ui, "P / N", "Previous / next in playlist");
                                 shortcut_row(ui, "F / F11", "Fullscreen");
                                 shortcut_row(ui, "Esc", "Exit fullscreen");
@@ -3270,6 +3626,22 @@ fn format_speed(speed: f64) -> String {
         text.pop();
     }
     text
+}
+
+/// Mixer gain as decibels (or `-∞` at silence), matching how audio apps label faders.
+fn gain_label(gain: f32) -> String {
+    if gain <= 0.0005 {
+        "-∞ dB".to_owned()
+    } else {
+        let db = 20.0 * gain.log10();
+        if db.abs() < 0.05 {
+            "0 dB".to_owned()
+        } else if db > 0.0 {
+            format!("+{db:.1} dB")
+        } else {
+            format!("{db:.1} dB")
+        }
+    }
 }
 
 fn settings_row(ui: &mut egui::Ui, label: &str, value: &str) {

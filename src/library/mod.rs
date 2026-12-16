@@ -49,6 +49,11 @@ CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS audio_mix (
+    media_id INTEGER PRIMARY KEY REFERENCES media(id) ON DELETE CASCADE,
+    spec TEXT NOT NULL
+);
 "#;
 
 /// Position fraction (within the last 5%) or absolute margin (10 s) that marks
@@ -558,6 +563,45 @@ impl Library {
                     params![media_id],
                 )
                 .map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// Stored multitrack mix for a media row, if the user changed it.
+    pub fn audio_mix(&self, media_id: i64) -> Result<Option<String>, String> {
+        self.conn
+            .query_row(
+                "SELECT spec FROM audio_mix WHERE media_id = ?1",
+                params![media_id],
+                |row| row.get::<_, String>(0),
+            )
+            .map(Some)
+            .or_else(|error| match error {
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                other => Err(other.to_string()),
+            })
+    }
+
+    /// Saves (or clears, with `None`) the mix applied to a media row.
+    pub fn set_audio_mix(&self, media_id: i64, spec: Option<&str>) -> Result<(), String> {
+        match spec {
+            Some(spec) => {
+                self.conn
+                    .execute(
+                        "INSERT INTO audio_mix (media_id, spec) VALUES (?1, ?2)
+                         ON CONFLICT(media_id) DO UPDATE SET spec = excluded.spec",
+                        params![media_id, spec],
+                    )
+                    .map_err(|error| error.to_string())?;
+            }
+            None => {
+                self.conn
+                    .execute(
+                        "DELETE FROM audio_mix WHERE media_id = ?1",
+                        params![media_id],
+                    )
+                    .map_err(|error| error.to_string())?;
+            }
         }
         Ok(())
     }
