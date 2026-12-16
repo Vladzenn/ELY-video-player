@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <!-- Background circle -->
+  <circle cx="128" cy="128" r="120" fill="#0D1117" stroke="#58A6FF" stroke-width="4"/>
+  <!-- Play triangle -->
+  <polygon points="100,78 100,178 178,128" fill="#58A6FF"/>
+  <!-- Circuit/tech accent lines -->
+  <path d="M56 128 L80 128 M176 128 L200 128" stroke="#58A6FF" stroke-width="3" stroke-linecap="round"/>
+  <path d="M128 56 L128 80 M128 176 L128 200" stroke="#58A6FF" stroke-width="3" stroke-linecap="round"/>
+  <!-- Corner brackets -->
+  <path d="M40 40 L70 40 M40 40 L40 70" stroke="#58A6FF" stroke-width="4" stroke-linecap="round"/>
+  <path d="M216 40 L186 40 M216 40 L216 70" stroke="#58A6FF" stroke-width="4" stroke-linecap="round"/>
+  <path d="M40 216 L70 216 M40 216 L40 186" stroke="#58A6FF" stroke-width="4" stroke-linecap="round"/>
+  <path d="M216 216 L186 216 M216 216 L216 186" stroke="#58A6FF" stroke-width="4" stroke-linecap="round"/>
+</svg>

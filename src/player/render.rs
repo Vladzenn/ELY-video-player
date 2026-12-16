@@ -148,7 +148,7 @@ impl RenderContext {
             h: height as c_int,
             internal_format: glow::RGBA8 as c_int,
         };
-        let mut flip_y: c_int = 0;
+        let mut flip_y: c_int = 1;
         let mut params = [
             MpvRenderParam {
                 rtype: MPV_RENDER_PARAM_OPENGL_FBO,

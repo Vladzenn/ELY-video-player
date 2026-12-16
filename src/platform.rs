@@ -120,14 +120,15 @@ pub fn register_file_associations(sample_file: Option<&std::path::Path>) -> Resu
         SHChangeNotify(0x0800_0000, 0x0000, std::ptr::null(), std::ptr::null());
     }
 
-    // 7. Invoke Windows "Open With" dialog on sample file or open Default Programs control panel
+    // 7. Invoke Windows "Open With" dialog properly quoted via cmd /c
     if let Some(path) = sample_file
         && path.exists()
     {
-        let path_str = path.to_string_lossy();
-        let _ = std::process::Command::new("rundll32.exe")
-            .args(["shell32.dll,OpenAs_RunDLL", &path_str])
-            .spawn();
+        let cmd = format!(
+            "rundll32.exe shell32.dll,OpenAs_RunDLL \"{}\"",
+            path.display()
+        );
+        let _ = std::process::Command::new("cmd").args(["/c", &cmd]).spawn();
         return Ok(());
     }
     let _ = std::process::Command::new("control")

@@ -27,6 +27,7 @@ eframe = { version = "0.38.1", default-features = false, features = [
     "system_fonts",
 ] }
 egui-phosphor = { version = "0.15.0", features = ["regular", "fill"] }
+image = "0.25"
 libloading = "0.9.1"
 rfd = "0.18.0"
 rusqlite = { version = "0.44.0", features = ["bundled"] }

@@ -1389,6 +1389,9 @@ impl eframe::App for ElyApp {
             return;
         }
 
+        // Detect maximized state (distinct from fullscreen) so video fills the window.
+        let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+
         // With a file loaded and the rail hidden, the video owns the whole
         // window: no margins, controls float over the picture.
         let theatre = playing && !self.sidebar_open && !self.fullscreen;
@@ -1406,7 +1409,7 @@ impl eframe::App for ElyApp {
                 .show(ui, |ui| self.sidebar(ui));
         }
 
-        let margin = if self.fullscreen {
+        let margin = if self.fullscreen || maximized {
             0
         } else if stage {
             10
