@@ -30,6 +30,7 @@ egui-phosphor = { version = "0.15.0", features = ["regular", "fill"] }
 libloading = "0.9.1"
 rfd = "0.18.0"
 rusqlite = { version = "0.44.0", features = ["bundled"] }
+winreg = "0.52"
 
 [profile.release]
 opt-level = 3

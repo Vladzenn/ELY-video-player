@@ -150,6 +150,7 @@ enum Action {
     ResetMixTracks,
     ToggleSidebar,
     ToggleSettings,
+    RegisterDefaultPlayer,
 }
 
 impl ElyApp {
@@ -1020,6 +1021,17 @@ impl ElyApp {
             }
             Action::ToggleSidebar => self.sidebar_open = !self.sidebar_open,
             Action::ToggleSettings => self.settings_open = !self.settings_open,
+            Action::RegisterDefaultPlayer => match crate::platform::register_file_associations() {
+                Ok(()) => {
+                    self.notice = Some(
+                        "ELY is now registered as your default video player for video formats."
+                            .to_owned(),
+                    );
+                }
+                Err(e) => {
+                    self.notice = Some(format!("Could not set default player: {e}"));
+                }
+            },
         }
     }
 
@@ -2096,6 +2108,44 @@ impl ElyApp {
                         egui::Label::new(RichText::new(db).size(10.5).color(theme::TEXT_FAINT))
                             .truncate(),
                     );
+                }
+                ui.add_space(10.0);
+                ui.label(RichText::new("SYSTEM").size(9.5).color(theme::TEXT_FAINT));
+                let is_default = crate::platform::is_file_association_registered();
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new(if is_default {
+                                "✓ Default video player"
+                            } else {
+                                "Set as default video player"
+                            })
+                            .size(12.0)
+                            .color(if is_default {
+                                theme::ACCENT
+                            } else {
+                                theme::TEXT
+                            }),
+                        )
+                        .fill(if is_default {
+                            theme::ACCENT_SOFT
+                        } else {
+                            theme::SURFACE
+                        })
+                        .stroke(Stroke::new(
+                            1.0,
+                            if is_default {
+                                theme::ACCENT
+                            } else {
+                                theme::BORDER
+                            },
+                        ))
+                        .corner_radius(8)
+                        .min_size(Vec2::new(ui.available_width(), 32.0)),
+                    )
+                    .clicked()
+                {
+                    actions.push(Action::RegisterDefaultPlayer);
                 }
                 ui.add_space(10.0);
                 ui.label(
