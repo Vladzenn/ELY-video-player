@@ -40,6 +40,7 @@ const BASE_OPTIONS: &[(&str, &str)] = &[
     ("volume-max", "130"),
     ("save-position-on-quit", "no"),
     ("screenshot-format", "png"),
+    ("sub-auto", "fuzzy"),
 ];
 
 /// Properties observed for asynchronous state updates.
@@ -193,6 +194,21 @@ impl PlayerSnapshot {
             .iter()
             .filter(|track| track.kind == "audio")
             .collect()
+    }
+
+    /// Subtitle tracks offered by the current file, embedded or external.
+    pub fn subtitle_tracks(&self) -> Vec<&TrackInfo> {
+        self.tracks
+            .iter()
+            .filter(|track| track.kind == "sub" || track.kind == "subtitle")
+            .collect()
+    }
+
+    /// The subtitle track currently selected, if captions are on.
+    pub fn selected_subtitle(&self) -> Option<&TrackInfo> {
+        self.tracks
+            .iter()
+            .find(|track| (track.kind == "sub" || track.kind == "subtitle") && track.selected)
     }
 }
 
@@ -370,6 +386,8 @@ impl Player {
 
         // A previous pause state would otherwise carry over to the new file.
         let _ = self.set_property_flag("pause", false);
+        // Let the new file pick its own default/auto subtitle track.
+        let _ = self.set_property_string("sid", "auto");
         // Drop the old graph; a queued mix is applied once the new tracks exist.
         self.clear_audio_mix_state();
         Ok(())
@@ -452,6 +470,32 @@ impl Player {
             })
             .unwrap_or_else(|| "Audio track".to_owned());
         self.command(&["audio-add", &path_str, "select", &title, "und"])?;
+        Ok(())
+    }
+
+    /// Selects subtitle track `id`, or turns captions off with `None`.
+    ///
+    /// mpv renders the chosen track into the video frame.
+    pub fn set_subtitle_track(&mut self, id: Option<i64>) -> Result<(), String> {
+        let result = match id {
+            Some(id) => self.set_property_string("sid", &id.to_string()),
+            None => self.set_property_string("sid", "no"),
+        };
+        result?;
+        // Reflect the choice immediately; the observed `track-list` confirms it.
+        for track in &mut self.snapshot.tracks {
+            if track.kind == "sub" || track.kind == "subtitle" {
+                track.selected = Some(track.id) == id;
+            }
+        }
+        Ok(())
+    }
+
+    /// Adds an external subtitle file and selects it as the active track.
+    pub fn add_subtitle_file(&mut self, path: &Path) -> Result<(), String> {
+        let path_str = path.to_string_lossy().into_owned();
+        self.command(&["sub-add", &path_str, "select"])?;
+        self.refresh_metadata();
         Ok(())
     }
 
@@ -1210,6 +1254,55 @@ mod tests {
         assert_eq!(tracks[2].display_label(), "JPN (track 2)");
         assert!(tracks[2].external);
         assert_eq!(tracks[2].external_filename.as_deref(), Some("extra.flac"));
+    }
+
+    #[test]
+    fn reports_subtitle_tracks_and_selection() {
+        let node = MpvValue::Array(vec![
+            map(&[
+                ("id", MpvValue::Int(1)),
+                ("type", MpvValue::String("video".to_owned())),
+                ("selected", MpvValue::Flag(true)),
+            ]),
+            map(&[
+                ("id", MpvValue::Int(1)),
+                ("type", MpvValue::String("audio".to_owned())),
+                ("selected", MpvValue::Flag(true)),
+            ]),
+            map(&[
+                ("id", MpvValue::Int(1)),
+                ("type", MpvValue::String("sub".to_owned())),
+                ("title", MpvValue::String("English".to_owned())),
+                ("selected", MpvValue::Flag(true)),
+                ("external", MpvValue::Flag(true)),
+            ]),
+            map(&[
+                ("id", MpvValue::Int(2)),
+                ("type", MpvValue::String("sub".to_owned())),
+                ("lang", MpvValue::String("spa".to_owned())),
+                ("selected", MpvValue::Flag(false)),
+            ]),
+        ]);
+        let snapshot = PlayerSnapshot {
+            tracks: parse_tracks(&node),
+            ..PlayerSnapshot::default()
+        };
+
+        assert_eq!(snapshot.subtitle_tracks().len(), 2);
+        let selected = snapshot.selected_subtitle().expect("subtitle selected");
+        assert_eq!(selected.id, 1);
+        assert_eq!(selected.display_label(), "English");
+        assert!(selected.external);
+        assert_eq!(
+            snapshot.subtitle_tracks()[1].display_label(),
+            "SPA (track 2)"
+        );
+        assert!(
+            snapshot
+                .audio_tracks()
+                .iter()
+                .all(|track| track.kind == "audio")
+        );
     }
 
     #[test]

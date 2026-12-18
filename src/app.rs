@@ -80,6 +80,8 @@ pub struct ElyApp {
     mixer_open: bool,
     /// File whose saved/default mix was last applied to the engine.
     mix_seeded_for: Option<PathBuf>,
+    /// Last selected subtitle track id, so `C` can turn captions back on.
+    last_subtitle_id: Option<i64>,
 
     /// Left rail visibility. Collapses automatically while a video plays.
     sidebar_open: bool,
@@ -141,6 +143,8 @@ enum Action {
         watched: bool,
     },
     ToggleMixer,
+    SetSubtitleTrack(Option<i64>),
+    LoadSubtitleFile,
     ToggleMixTrack(i64),
     SetMixGain {
         id: i64,
@@ -194,6 +198,7 @@ impl ElyApp {
             last_settings_save: now,
             mixer_open: false,
             mix_seeded_for: None,
+            last_subtitle_id: None,
             sidebar_open: true,
             settings_open: false,
             controls_touched_at: now,
@@ -412,6 +417,82 @@ impl ElyApp {
         }
         if let Some(folder) = dialog.pick_folder() {
             self.add_folder(folder);
+        }
+    }
+
+    fn choose_subtitle_file(&mut self) {
+        if self.player.is_none() {
+            self.notice =
+                Some("The playback engine is unavailable. Retry it from Settings.".to_owned());
+            return;
+        }
+        let mut dialog = rfd::FileDialog::new()
+            .set_title("Load subtitle file")
+            .add_filter(
+                "Subtitle files",
+                &["srt", "ass", "ssa", "vtt", "sub", "idx", "sup"],
+            )
+            .add_filter("All files", &["*"]);
+        if let Some(dir) = &self.last_dir {
+            dialog = dialog.set_directory(dir);
+        }
+        let Some(path) = dialog.pick_file() else {
+            return;
+        };
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "subtitle".to_owned());
+        let result = self.player.as_mut().map(|player| {
+            (
+                player.add_subtitle_file(&path),
+                player.snapshot().selected_subtitle().map(|track| track.id),
+            )
+        });
+        match result {
+            Some((Ok(()), selected)) => {
+                if let Some(id) = selected {
+                    self.last_subtitle_id = Some(id);
+                }
+                self.notice = Some(format!("Loaded subtitles: {name}"));
+            }
+            Some((Err(error), _)) => {
+                self.notice = Some(format!("Could not load subtitles from {name}: {error}"));
+            }
+            None => {}
+        }
+    }
+
+    fn toggle_captions(&mut self) {
+        let Some(player) = self.player.as_mut() else {
+            return;
+        };
+        let snapshot = player.snapshot().clone();
+        if let Some(current) = snapshot.selected_subtitle() {
+            let id = current.id;
+            self.last_subtitle_id = Some(id);
+            if let Err(error) = player.set_subtitle_track(None) {
+                self.notice = Some(format!("Could not turn captions off: {error}"));
+            }
+            return;
+        }
+        let subs = snapshot.subtitle_tracks();
+        if subs.is_empty() {
+            self.notice = Some(
+                "No subtitle tracks in this file. Use the CC menu to load a subtitle file."
+                    .to_owned(),
+            );
+            return;
+        }
+        let target = self
+            .last_subtitle_id
+            .filter(|id| subs.iter().any(|track| track.id == *id))
+            .or_else(|| subs.first().map(|track| track.id));
+        if let Some(id) = target {
+            match player.set_subtitle_track(Some(id)) {
+                Ok(()) => self.last_subtitle_id = Some(id),
+                Err(error) => self.notice = Some(format!("Could not turn captions on: {error}")),
+            }
         }
     }
 
@@ -718,6 +799,7 @@ impl ElyApp {
         }
 
         self.queue_index = Some(index);
+        self.last_subtitle_id = None;
         self.last_phase = PlaybackPhase::Loading;
         self.last_saved_position = start.unwrap_or(0.0);
         self.last_saved_at = Instant::now();
@@ -785,6 +867,7 @@ impl ElyApp {
         self.queue_source = None;
         self.pending_advance = None;
         self.seek_preview = None;
+        self.last_subtitle_id = None;
         self.last_phase = PlaybackPhase::Idle;
         self.library_dirty = true;
         self.sync_library();
@@ -1010,6 +1093,22 @@ impl ElyApp {
             Action::PlayAll(playlist_id) => self.play_all(playlist_id),
             Action::ToggleWatched { media_id, watched } => self.toggle_watched(media_id, watched),
             Action::ToggleMixer => self.mixer_open = !self.mixer_open,
+            Action::SetSubtitleTrack(id) => {
+                let Some(player) = self.player.as_mut() else {
+                    return;
+                };
+                match player.set_subtitle_track(id) {
+                    Ok(()) => {
+                        if let Some(id) = id {
+                            self.last_subtitle_id = Some(id);
+                        }
+                    }
+                    Err(error) => {
+                        self.notice = Some(format!("Could not change subtitles: {error}"));
+                    }
+                }
+            }
+            Action::LoadSubtitleFile => self.choose_subtitle_file(),
             Action::ToggleMixTrack(id) => self.update_mix(|mix| mix.toggle(id)),
             Action::SetMixGain { id, gain } => self.update_mix(|mix| mix.set_gain(id, gain)),
             Action::MuteAllMixTracks(muted) => {
@@ -1181,6 +1280,11 @@ impl ElyApp {
                 egui::Key::M => {
                     if !repeat && let Some(player) = self.player.as_mut() {
                         player.toggle_mute();
+                    }
+                }
+                egui::Key::C => {
+                    if !repeat {
+                        self.toggle_captions();
                     }
                 }
                 egui::Key::OpenBracket => {
@@ -1709,9 +1813,6 @@ impl ElyApp {
         {
             actions.push(Action::TogglePause);
         }
-        if stage_response.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        }
 
         ui.painter()
             .rect_filled(stage_rect, 0.0, Color32::from_rgb(3, 4, 7));
@@ -1773,13 +1874,19 @@ impl ElyApp {
         }
     }
 
-    /// True when the on-screen controls should be visible: always while paused,
-    /// buffering or finished, and for a few seconds after the pointer moves.
+    /// True when the on-screen controls should be visible: while the pointer
+    /// moves or presses, while paused/buffering/finished, while a panel or menu
+    /// is open, while hovering the transport bar, and for a few seconds after
+    /// the last pointer activity. A resting pointer over the picture lets the
+    /// controls hide while the video keeps playing.
     fn controls_visible(&self, snapshot: &PlayerSnapshot, ctx: &egui::Context) -> bool {
-        if ctx.egui_wants_pointer_input() && ctx.input(|i| i.pointer.is_moving()) {
+        if ctx.input(|i| i.pointer.is_moving() || i.pointer.any_down()) {
             return true;
         }
-        if self.settings_open || snapshot.paused_for_cache {
+        if self.settings_open || self.mixer_open || snapshot.paused_for_cache {
+            return true;
+        }
+        if ctx.any_popup_open() {
             return true;
         }
         if !matches!(
@@ -2046,17 +2153,24 @@ impl ElyApp {
             });
         }
 
-        // Keep the bar from vanishing mid-drag.
-        if ctx.is_pointer_over_egui() {
-            self.controls_touched_at = Instant::now();
-        }
-
         self.run_actions(actions, ctx);
     }
 
     /// Compact settings for the floating panel: engine status, library location
     /// and the shortcut cheatsheet.
     fn settings_overlay(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        let captions_status = self
+            .player
+            .as_ref()
+            .map(|player| {
+                let snapshot = player.snapshot();
+                match snapshot.selected_subtitle() {
+                    Some(track) => track.display_label(),
+                    None if snapshot.subtitle_tracks().is_empty() => "none in this file".to_owned(),
+                    None => "off".to_owned(),
+                }
+            })
+            .unwrap_or_else(|| "—".to_owned());
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new(icon::GEAR_SIX)
@@ -2099,6 +2213,7 @@ impl ElyApp {
                         },
                     );
                 }
+                hyper_ui_row(ui, "Captions", &captions_status);
                 ui.add_space(10.0);
                 ui.label(RichText::new("LIBRARY").size(9.5).color(theme::TEXT_FAINT));
                 if let Some(library) = &self.library {
@@ -2172,6 +2287,7 @@ impl ElyApp {
                             ("Shift + ← / →", "Seek 1 s"),
                             ("↑ / ↓", "Volume"),
                             ("M", "Mute"),
+                            ("C", "Captions"),
                             ("A", "Audio mixer"),
                             ("Tab", "Panels"),
                             ("S", "This panel"),
@@ -2646,6 +2762,82 @@ impl ElyApp {
                         .color(theme::TEXT_FAINT),
                 )
                 .on_hover_text("Playback speed  [ / ]");
+                ui.add_space(2.0);
+
+                let subtitle_tracks = snapshot.subtitle_tracks();
+                let selected_subtitle = snapshot.selected_subtitle();
+                let selected_subtitle_id = selected_subtitle.map(|track| track.id);
+                let caption_tooltip = match selected_subtitle {
+                    Some(track) => format!("Captions: {} (C)", track.display_label()),
+                    None => "Captions / subtitles (C)".to_owned(),
+                };
+                let captions_response = icon_button_response(
+                    ui,
+                    icon::CLOSED_CAPTIONING,
+                    32.0,
+                    &caption_tooltip,
+                    true,
+                    Some(if selected_subtitle_id.is_some() {
+                        theme::ACCENT
+                    } else {
+                        theme::TEXT_MUTED
+                    }),
+                );
+                egui::Popup::menu(&captions_response)
+                    .align(egui::RectAlign::TOP_END)
+                    .gap(6.0)
+                    .show(|ui| {
+                        ui.set_min_width(230.0);
+                        ui.label(RichText::new("CAPTIONS").size(9.5).color(theme::TEXT_FAINT));
+                        if ui
+                            .selectable_label(
+                                selected_subtitle_id.is_none(),
+                                RichText::new("Off").size(13.0),
+                            )
+                            .clicked()
+                        {
+                            actions.push(Action::SetSubtitleTrack(None));
+                            ui.close();
+                        }
+                        for track in &subtitle_tracks {
+                            let mut label = track.display_label();
+                            if track.external {
+                                label.push_str("  ·  external");
+                            }
+                            let selected = selected_subtitle_id == Some(track.id);
+                            if ui
+                                .selectable_label(selected, RichText::new(label).size(13.0))
+                                .clicked()
+                            {
+                                actions.push(Action::SetSubtitleTrack(Some(track.id)));
+                                ui.close();
+                            }
+                        }
+                        if subtitle_tracks.is_empty() {
+                            ui.label(
+                                RichText::new("No subtitle tracks in this file")
+                                    .size(11.5)
+                                    .color(theme::TEXT_FAINT),
+                            );
+                        }
+                        ui.separator();
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(format!(
+                                        "{}  Load subtitle file…",
+                                        icon::UPLOAD_SIMPLE
+                                    ))
+                                    .size(13.0),
+                                )
+                                .frame(false),
+                            )
+                            .clicked()
+                        {
+                            actions.push(Action::LoadSubtitleFile);
+                            ui.close();
+                        }
+                    });
             });
         });
     }
@@ -3115,6 +3307,7 @@ impl ElyApp {
                                 shortcut_row(ui, "Shift + ← / →", "Seek 1 second");
                                 shortcut_row(ui, "↑ / ↓", "Volume up / down");
                                 shortcut_row(ui, "M", "Mute");
+                                shortcut_row(ui, "C", "Captions on / off");
                                 shortcut_row(ui, "A", "Audio mixer");
                                 shortcut_row(ui, "P / N", "Previous / next in playlist");
                                 shortcut_row(ui, "F / F11", "Fullscreen");
@@ -3331,14 +3524,14 @@ fn danger_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     )
 }
 
-fn icon_button(
+fn icon_button_response(
     ui: &mut egui::Ui,
     glyph: &str,
     size: f32,
     tooltip: &str,
     enabled: bool,
     tint: Option<Color32>,
-) -> bool {
+) -> egui::Response {
     let sense = if enabled {
         Sense::click()
     } else {
@@ -3362,9 +3555,18 @@ fn icon_button(
         FontId::new(size * 0.45, FontFamily::Proportional),
         color,
     );
-    let clicked = response.clicked();
-    response.on_hover_text(tooltip);
-    clicked && enabled
+    response.on_hover_text(tooltip)
+}
+
+fn icon_button(
+    ui: &mut egui::Ui,
+    glyph: &str,
+    size: f32,
+    tooltip: &str,
+    enabled: bool,
+    tint: Option<Color32>,
+) -> bool {
+    icon_button_response(ui, glyph, size, tooltip, enabled, tint).clicked() && enabled
 }
 
 fn primary_button(ui: &mut egui::Ui, glyph: &str, size: f32, tooltip: &str) -> bool {
