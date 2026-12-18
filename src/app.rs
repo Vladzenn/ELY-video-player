@@ -2084,7 +2084,7 @@ impl ElyApp {
         let bar_width = (bounds.width() - settings_room - pad * 2.0).clamp(300.0, 1180.0);
         let bar_height = 128.0;
         let bar_rect = Rect::from_min_size(
-            pos2(bounds.left() + pad, bounds.bottom() - bar_height - pad),
+            pos2(bounds.center().x - bar_width / 2.0, bounds.bottom() - bar_height - pad),
             vec2(bar_width, bar_height),
         );
         self.controls_rect = visible.then_some(bar_rect);
