@@ -1920,7 +1920,7 @@ impl ElyApp {
                 PlaybackPhase::Playing | PlaybackPhase::Loading
             )
         {
-            ctx.set_cursor_icon(egui::CursorIcon::Default);
+            ctx.set_cursor_icon(egui::CursorIcon::None);
         }
 
         // A left-edge handle reopens the rail; otherwise nothing identifies the
@@ -2093,7 +2093,7 @@ impl ElyApp {
         let settings_room = if self.settings_open { 340.0 } else { 0.0 };
         let bar_width = (bounds.width() - settings_room - pad * 2.0).clamp(300.0, 1180.0);
         let bar_height = 128.0;
-        let bar_bottom_pad = if self.fullscreen { 8.0 } else { 12.0 };
+        let bar_bottom_pad = if self.fullscreen { 2.0 } else { 4.0 };
         let bar_rect = Rect::from_min_size(
             pos2(bounds.center().x - bar_width / 2.0, bounds.bottom() - bar_height - bar_bottom_pad),
             vec2(bar_width, bar_height),
